@@ -1,0 +1,24 @@
+[package]
+name = "simplegameslinux"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A simple launcher for Windows (Proton/Wine) and Linux games"
+
+[dependencies]
+dirs = "7.0.0"
+eframe = "0.38.0"
+egui_extras = { version = "0.38.0", features = ["image", "file"] }
+flate2 = "1.1.11"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp"] }
+pelite = "0.10.0"
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+strsim = "0.11.1"
+tar = "0.4.46"
+ureq = { version = "3.6.0", features = ["json", "platform-verifier"] }
+
+[profile.release]
+strip = true

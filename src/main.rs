@@ -1,0 +1,52 @@
+//! SimpleGamesLinux: one launcher for Windows (.exe) and Linux games.
+
+mod app;
+mod art;
+mod deps;
+mod launch;
+mod model;
+mod net;
+mod paths;
+mod proton;
+mod scan;
+mod steam;
+
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("simplegameslinux {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => {
+                println!(
+                    "SimpleGamesLinux {}\nA launcher for Windows and Linux games.\n\nRun it with no arguments to open the window.\n  --version   print the version",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("SimpleGamesLinux")
+        .with_app_id("simplegameslinux")
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([560.0, 420.0]);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/simplegameslinux.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "SimpleGamesLinux",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+    )
+}
