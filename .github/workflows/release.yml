@@ -1,0 +1,59 @@
+# Publishes a precompiled release whenever the version in Cargo.toml has none yet.
+# To release: bump `version` in Cargo.toml (1.1.0 becomes tag v1.1) and push to main.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out the tag
+        id: tag
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          tag="v${version}"
+          tag="${tag%.0}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; nothing to do."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust
+        if: steps.tag.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install zig
+        if: steps.tag.outputs.exists == 'false'
+        run: pip install --break-system-packages ziglang cargo-zigbuild
+
+      - name: Test
+        if: steps.tag.outputs.exists == 'false'
+        run: cargo test --locked
+
+      - name: Build and package
+        if: steps.tag.outputs.exists == 'false'
+        run: packaging/package.sh "${{ steps.tag.outputs.tag }}"
+
+      - name: Publish the release
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          tag="${{ steps.tag.outputs.tag }}"
+          notes="packaging/notes/$tag.md"
+          if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS \
+            --title "$tag" --target "$GITHUB_SHA" "$@"
