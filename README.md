@@ -241,3 +241,7 @@ cargo test
 ```
 
 Written in Rust with [egui](https://github.com/emilk/egui).
+
+### Making a release
+
+Bump `version` in `Cargo.toml` (`1.1.0` becomes release `v1.1`) and push to `main`. GitHub Actions runs the tests, builds a binary that works on any distro with glibc 2.28 or newer, packs it with the install scripts, and publishes the release. Put release notes in `packaging/notes/v1.1.md` first, or it writes them from the commit list. To build the same package locally, run `packaging/package.sh v1.1` (needs `pip install ziglang cargo-zigbuild`).
