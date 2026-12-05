@@ -382,9 +382,14 @@ impl App {
             let game = Game::new(
                 id.clone(),
                 f.name.clone(),
-                GameKind::Windows {
-                    prefix: self.paths.new_prefix(&id),
-                    exe: f.path.clone(),
+                match f.ty {
+                    ExeType::Windows => GameKind::Windows {
+                        prefix: self.paths.new_prefix(&id),
+                        exe: f.path.clone(),
+                    },
+                    ExeType::Native => GameKind::Native {
+                        exe: f.path.clone(),
+                    },
                 },
                 Source::Downloads,
             );
@@ -1122,14 +1127,14 @@ impl App {
                 let s = &mut self.lib.settings;
                 self.dirty |= ui.checkbox(&mut s.scan_on_start, "Scan for new games when the launcher starts").changed();
                 self.dirty |= ui
-                    .checkbox(&mut s.watch_downloads, "Watch Downloads for installers and .exe files (asks once per file)")
+                    .checkbox(&mut s.watch_downloads, "Watch Downloads and the folders in it for installers and games (asks once per file)")
                     .changed();
                 self.dirty |= ui
                     .checkbox(&mut s.online_art, "Look up cover art online (Steam store), by game name")
                     .changed();
                 ui.add_space(6.0);
                 ui.label(RichText::new("Always scanned:").strong());
-                for p in ["~/Games", "~/GOG Games", "~/.wine", "Bottles prefixes", "Steam libraries", "~/Downloads"] {
+                for p in ["~/Games", "~/GOG Games", "~/.wine", "Bottles prefixes", "Steam libraries", "~/Downloads (and its folders)"] {
                     ui.label(RichText::new(format!("  {p}")).weak());
                 }
                 ui.add_space(4.0);
@@ -1203,15 +1208,18 @@ impl App {
         };
         let runner = self.resolve(&RunnerChoice::Auto).map(|r| r.label());
         let pending = self.prompts.len();
+        let downloads = self.paths.downloads();
         let mut answer = None;
         let mut skip_all = false;
         egui::Modal::new(egui::Id::unique("download-prompt")).show(ctx, |ui| {
             ui.set_width(440.0);
-            let title = if f.is_installer { "New installer in Downloads" } else { "New program in Downloads" };
+            let title = if f.is_installer { "New installer in Downloads" } else { "New game in Downloads" };
             ui.label(RichText::new(title).size(18.0).strong());
             ui.add_space(6.0);
             ui.label(RichText::new(&f.name).strong().color(ACCENT));
-            ui.label(RichText::new(f.path.file_name().unwrap_or_default().to_string_lossy()).weak());
+            // Where it is inside Downloads, e.g. "games/Cool Game/CoolGame.exe".
+            let shown = f.path.strip_prefix(&downloads).unwrap_or(&f.path);
+            ui.add(egui::Label::new(RichText::new(shown.display().to_string()).weak()).truncate());
             ui.add_space(6.0);
             if f.is_installer {
                 ui.label(format!(
@@ -1219,7 +1227,10 @@ impl App {
                     runner.as_deref().unwrap_or("Proton/Wine")
                 ));
             } else {
-                ui.label("Add it to your library as a Windows game?");
+                ui.label(match f.ty {
+                    ExeType::Windows => "Add it to your library as a Windows game?",
+                    ExeType::Native => "Add it to your library as a Linux game?",
+                });
             }
             ui.add_space(4.0);
             ui.label(RichText::new("You won't be asked about this file again.").small().weak());

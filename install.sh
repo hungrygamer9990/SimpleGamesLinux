@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SimpleGamesLinux installer
-#   ./install.sh              build and install (or update) for your user
+#   ./install.sh              build and install for your user
 #   ./install.sh --no-deps    skip system packages (Wine, winetricks, umu-launcher...)
-#   ./install.sh --uninstall  remove the launcher (your library and prefixes are kept)
+#   To update: ./update.sh    To uninstall: ./uninstall.sh
 set -euo pipefail
 
 APP=simplegameslinux
@@ -23,7 +23,7 @@ MODE=install
 for arg in "$@"; do
     case "$arg" in
         --no-deps) DEPS=0 ;;
-        --uninstall) MODE=uninstall ;;
+        --uninstall) MODE=uninstall ;;  # kept for older instructions; same as ./uninstall.sh
         -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $arg (try --help)" ;;
     esac
@@ -41,12 +41,7 @@ refresh_menus() {
 }
 
 if [ "$MODE" = uninstall ]; then
-    rm -f "$BIN_DIR/$APP" "$DESKTOP_FILE" "$ICON_SVG" "$ICON_PNG"
-    refresh_menus
-    info "SimpleGamesLinux is uninstalled."
-    echo "Your library, Windows prefixes and saves are still in $DATA_HOME/$APP"
-    echo "Delete that folder too if you want them gone."
-    exit 0
+    exec "$REPO/uninstall.sh"
 fi
 
 # ---------------------------------------------------------------- system packages
@@ -158,7 +153,9 @@ info "Building SimpleGamesLinux with Rust $RUST_VERSION (the first build takes a
 "$CARGO" build --release --locked --manifest-path "$REPO/Cargo.toml"
 
 info "Installing..."
-install -Dm755 "$REPO/target/release/$APP" "$BIN_DIR/$APP"
+# Copy then rename, so this works even while the launcher is open.
+install -Dm755 "$REPO/target/release/$APP" "$BIN_DIR/.$APP.new"
+mv -f "$BIN_DIR/.$APP.new" "$BIN_DIR/$APP"
 install -Dm644 "$REPO/assets/$APP.svg" "$ICON_SVG"
 install -Dm644 "$REPO/assets/$APP.png" "$ICON_PNG"
 mkdir -p "$(dirname "$DESKTOP_FILE")"
@@ -184,4 +181,8 @@ case ":$PATH:" in
     *) echo "    Or run: $BIN_DIR/$APP"
        echo "    ($BIN_DIR isn't on your PATH. The menu entry works anyway.)" ;;
 esac
-echo "    To update later: cd \"$REPO\" && git pull && ./install.sh"
+# Linux keeps only the first 15 characters of a process name ("simplegameslinu").
+if command -v pgrep >/dev/null 2>&1 && pgrep -x "${APP:0:15}" >/dev/null 2>&1; then
+    echo "    SimpleGamesLinux is open: restart it to use the new version."
+fi
+echo "    To update later: cd \"$REPO\" && ./update.sh"

@@ -25,6 +25,8 @@ pub struct DownloadFind {
     pub name: String,
     /// "setup"/"install" in the name: we offer to run it. Otherwise we offer to add it.
     pub is_installer: bool,
+    /// Windows or Linux program (installers are always Windows).
+    pub ty: ExeType,
 }
 
 /// What kind of program a file is.
@@ -85,30 +87,203 @@ pub fn scan(cfg: &ScanConfig) -> ScanOutput {
     out
 }
 
-/// .exe files in Downloads (top level only).
+/// Installers and games in Downloads: loose .exe files at the top, plus folders inside it
+/// (an unzipped game, a GOG installer with its .bin parts, folders of folders).
 pub fn scan_downloads(dir: &Path) -> Vec<DownloadFind> {
+    let mut finds = Vec::new();
+    for path in files_in(dir) {
+        if !has_ext(&path, "exe") {
+            continue;
+        }
+        let stem = stem_lower(&path);
+        if is_support_program(&stem) {
+            continue;
+        }
+        finds.push(DownloadFind {
+            name: installer_or_file_name(&path, dir),
+            is_installer: is_installer_name(&stem),
+            ty: ExeType::Windows,
+            path,
+        });
+    }
+    let mut budget = 20_000usize; // stop walking enormous Downloads folders
+    for sub in subdirs(dir) {
+        walk_download_folder(&sub, 1, &mut budget, &mut finds);
+    }
+    finds.sort_by(|a, b| a.path.cmp(&b.path));
+    finds
+}
+
+/// How deep to look inside Downloads.
+const DOWNLOADS_DEPTH: usize = 4;
+
+fn walk_download_folder(
+    dir: &Path,
+    depth: usize,
+    budget: &mut usize,
+    finds: &mut Vec<DownloadFind>,
+) {
+    if depth > DOWNLOADS_DEPTH || *budget == 0 || SKIP_DIRS.contains(&file_name_lower(dir).as_str())
+    {
+        return;
+    }
+    let files = files_in(dir);
+    let dirs = subdirs(dir);
+    *budget = budget.saturating_sub(files.len() + dirs.len());
+
+    // Installers here: offer each one, and don't treat the folder as a game.
+    let installers: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| has_ext(p, "exe"))
+        .filter(|p| {
+            let stem = stem_lower(p);
+            is_installer_name(&stem) && !is_support_program(&stem)
+        })
+        .collect();
+    if !installers.is_empty() {
+        for path in installers {
+            finds.push(DownloadFind {
+                name: installer_or_file_name(path, dir),
+                is_installer: true,
+                ty: ExeType::Windows,
+                path: path.clone(),
+            });
+        }
+        return;
+    }
+
+    // A folder with a program right in it is a game folder (an unzipped game).
+    let has_program = files.iter().any(|p| {
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        std::fs::metadata(p).is_ok_and(|m| exe_type_of(p, &m).is_some())
+            && !JUNK.iter().any(|j| name.contains(j))
+    });
+    if has_program {
+        if let Some((exe, ty)) = best_executable(dir)
+            && (ty == ExeType::Windows || looks_like_game_binary(&exe, dir))
+        {
+            finds.push(DownloadFind {
+                path: exe,
+                name: game_folder_name(dir),
+                is_installer: false,
+                ty,
+            });
+        }
+        return;
+    }
+
+    // Otherwise it's a folder of folders: look inside.
+    for sub in dirs {
+        walk_download_folder(&sub, depth + 1, budget, finds);
+    }
+}
+
+fn is_installer_name(stem: &str) -> bool {
+    (stem.contains("setup") || stem.contains("install")) && !stem.contains("unins")
+}
+
+/// Uninstallers and the runtime installers games ship with (DirectX, Visual C++, .NET...).
+fn is_support_program(stem: &str) -> bool {
+    const SUPPORT: &[&str] = &[
+        "unins",
+        "dxsetup",
+        "dxwebsetup",
+        "vcredist",
+        "vc_redist",
+        "redist",
+        "directx",
+        "dotnet",
+        "ndp4",
+        "ndp48",
+        "oalinst",
+        "physx",
+        "prereq",
+        "easyanticheat",
+        "battleye",
+        "xnafx",
+    ];
+    SUPPORT.iter().any(|s| stem.contains(s))
+}
+
+/// A Linux binary in Downloads only counts as a game when it looks like one, since
+/// unpacked tools (node, ffmpeg...) live there too.
+fn looks_like_game_binary(exe: &Path, dir: &Path) -> bool {
+    let name = exe
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    if name == "start.sh"
+        || name.ends_with(".x86_64")
+        || name.ends_with(".x86")
+        || name.ends_with(".appimage")
+    {
+        return true;
+    }
+    // bin/ next to include/, lib/ or share/ is how software packages are laid out, not games.
+    if file_name_lower(dir) == "bin"
+        && let Some(root) = dir.parent()
+        && ["include", "lib", "share"]
+            .iter()
+            .any(|d| root.join(d).is_dir())
+    {
+        return false;
+    }
+    let stem = normalize(&clean_name(&name));
+    let folder = normalize(&game_folder_name(dir));
+    stem.len() >= 3 && folder.len() >= 3 && (folder.contains(&stem) || stem.contains(&folder))
+}
+
+/// Folder names that hold a game's files rather than naming the game.
+const GENERIC_FOLDERS: &[&str] = &[
+    "bin", "bin32", "bin64", "game", "binaries", "win64", "win32", "x64", "x86", "x86_64",
+    "windows", "linux", "release", "data", "app", "files",
+];
+
+/// A readable name from a game's folder, skipping generic folders like bin/ or Win64/.
+fn game_folder_name(dir: &Path) -> String {
+    let mut current = dir;
+    while GENERIC_FOLDERS.contains(&file_name_lower(current).as_str())
+        && let Some(parent) = current.parent()
+    {
+        current = parent;
+    }
+    clean_name(&current.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// "setup_hollow_knight_1.5.exe" → "Hollow Knight"; a bare "setup.exe" is named after its folder.
+fn installer_or_file_name(path: &Path, dir: &Path) -> String {
+    let name = clean_name(&path.file_name().unwrap_or_default().to_string_lossy());
+    if name.to_lowercase().ends_with(".exe") || normalize(&name).len() < 2 {
+        game_folder_name(dir)
+    } else {
+        name
+    }
+}
+
+fn stem_lower(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut finds: Vec<DownloadFind> = entries
+    let mut files: Vec<PathBuf> = entries
         .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
-        .filter(|p| p.is_file() && has_ext(p, "exe"))
-        .map(|path| {
-            let stem = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            DownloadFind {
-                name: clean_name(&path.file_name().unwrap_or_default().to_string_lossy()),
-                is_installer: stem.contains("setup") || stem.contains("install"),
-                path,
-            }
-        })
+        .filter(|p| p.is_file())
         .collect();
-    finds.sort_by(|a, b| a.path.cmp(&b.path));
-    finds
+    files.sort();
+    files
 }
 
 /// Games inside a Wine prefix's Program Files / GOG Games folders.
@@ -525,6 +700,56 @@ mod tests {
         assert_eq!(best_executable(&gog2).unwrap().0, gog2.join("start.sh"));
 
         assert!(best_executable(&d.join("missing")).is_none());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn finds_installers_and_games_in_download_folders() {
+        let d = tmp("dlnested");
+        let dl = d.join("Downloads");
+        // Loose files at the top: a game and an uninstaller (never offered).
+        touch(&dl.join("Celeste.exe"), 1000);
+        touch(&dl.join("uninstall.exe"), 1000);
+        // A GOG installer with its .bin part, inside a folder.
+        touch(&dl.join("GOG/setup_hollow_knight_1.5.78_(64bit).exe"), 1000);
+        touch(
+            &dl.join("GOG/setup_hollow_knight_1.5.78_(64bit)-1.bin"),
+            1000,
+        );
+        // A bare setup.exe is named after its folder.
+        touch(&dl.join("Moonlit Harbor v1.0/setup.exe"), 1000);
+        // An unzipped game two folders deep, shipping its own DirectX installer.
+        let game = dl.join("games/cool_game_v1.2/Cool Game");
+        touch(&game.join("CoolGame.exe"), 300_000);
+        touch(&game.join("UnityCrashHandler64.exe"), 1_000_000);
+        touch(&game.join("_CommonRedist/DirectX/DXSETUP.exe"), 500_000);
+        // A Linux game, and an unpacked tool that isn't a game.
+        elf(&dl.join("Neon Drift/NeonDrift.x86_64"));
+        elf(&dl.join("node-v20-linux-x64/bin/node"));
+        fs::create_dir_all(dl.join("node-v20-linux-x64/include/node")).unwrap();
+        fs::create_dir_all(dl.join("node-v20-linux-x64/share/doc")).unwrap();
+        // Exes in a generic subfolder get the game's name, not "Win64".
+        touch(&dl.join("Starfall Odyssey/Win64/Starfall.exe"), 2_000_000);
+        // Too deep to look.
+        touch(&dl.join("a/b/c/d/e/Deep.exe"), 1000);
+
+        let finds = scan_downloads(&dl);
+        let summary: Vec<(String, bool, ExeType)> = finds
+            .iter()
+            .map(|f| (f.name.clone(), f.is_installer, f.ty))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Celeste".to_string(), false, ExeType::Windows),
+                ("Hollow Knight".to_string(), true, ExeType::Windows),
+                ("Moonlit Harbor".to_string(), true, ExeType::Windows),
+                ("Neon Drift".to_string(), false, ExeType::Native),
+                ("Starfall Odyssey".to_string(), false, ExeType::Windows),
+                ("Cool Game".to_string(), false, ExeType::Windows),
+            ]
+        );
+        assert_eq!(finds[5].path, game.join("CoolGame.exe"));
         let _ = fs::remove_dir_all(d);
     }
 

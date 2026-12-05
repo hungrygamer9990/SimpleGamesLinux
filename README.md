@@ -13,7 +13,7 @@ Found automatically, with cover art, launched with one click.
 [![Proton](https://img.shields.io/badge/Proton-Experimental%20%C2%B7%20GE-1b2838?logo=steam&logoColor=white)](#how-it-runs-games)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-b7410e?logo=rust&logoColor=white)](#build-from-source)
 
-[Install](#install) · [Features](#features) · [Screenshots](#screenshots) · [How it runs games](#how-it-runs-games) · [FAQ](#faq)
+[Install](#install) · [Update](#update) · [Uninstall](#uninstall) · [Features](#features) · [Screenshots](#screenshots) · [FAQ](#faq)
 
 <br>
 
@@ -40,13 +40,40 @@ Then open **SimpleGamesLinux** from your app menu.
 3. **Builds** the launcher (a few minutes the first time)
 4. Adds it to your **app menu**
 
-Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Pop!_OS), **Fedora** (Nobara) and **openSUSE**.
+Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Pop!_OS), **Fedora** (Nobara) and **openSUSE**. To install without touching system packages, run `./install.sh --no-deps`.
 
-| To... | Run |
+## Update
+
+```bash
+cd SimpleGamesLinux
+./update.sh
+```
+
+`update.sh` pulls the latest version from GitHub, shows what changed and rebuilds. If you already have the latest version, it says so and does nothing.
+
+| Option | What it does |
 | --- | --- |
-| Update | `git pull && ./install.sh` |
-| Install without touching system packages | `./install.sh --no-deps` |
-| Uninstall (keeps your library and saves) | `./install.sh --uninstall` |
+| `./update.sh --deps` | Also re-checks system packages (Wine, winetricks, umu-launcher) |
+| `./update.sh --force` | Rebuilds and reinstalls even when nothing changed |
+
+If SimpleGamesLinux is open while it updates, restart it to use the new version.
+
+## Uninstall
+
+```bash
+cd SimpleGamesLinux
+./uninstall.sh
+```
+
+This removes the launcher and its menu entry. Your library, each game's Windows prefix and your saves are kept, so reinstalling picks up where you left off.
+
+To delete everything, saves included:
+
+```bash
+./uninstall.sh --purge
+```
+
+It asks you to type `yes` first. Your games themselves (`~/Games`, Steam, `~/.wine`) and any GE-Proton builds are never touched. After uninstalling, you can delete the `SimpleGamesLinux` folder too.
 
 ## Features
 
@@ -61,7 +88,7 @@ Scans `~/Games`, `~/GOG Games`, Lutris and Heroic folders, `~/.wine`, Bottles an
 <td width="50%" valign="top">
 
 ### 📥 Watches your Downloads
-Download a `setup.exe` and it asks once: **Install?** The installer runs in its own Windows prefix, and the game appears in your library when it finishes. Other `.exe` files get an *Add to library?* prompt.
+Download a `setup.exe` and it asks once: **Install?** The installer runs in its own Windows prefix, and the game appears in your library when it finishes. It looks inside folders too (up to four levels down), so an unzipped game or a GOG installer in its own folder gets an *Add to library?* or *Install?* prompt. It never offers uninstallers or the DirectX and Visual C++ setups that games ship with.
 
 </td>
 </tr>
@@ -155,7 +182,7 @@ Right-click it → **Properties** → **Open log** to see what went wrong. Commo
 <details>
 <summary><b>A game is missing from my library.</b></summary>
 
-Press **Scan**, add its folder under **Settings → Your extra folders**, or use **Add game** to pick its `.exe` or Linux binary directly.
+Press **Scan**, add its folder under **Settings → Your extra folders**, or use **Add game** to pick its `.exe` or Linux binary directly. Games in Downloads are asked about only once; **Settings → Ask again about Downloads files** brings back the prompts you skipped.
 </details>
 
 <details>
@@ -179,7 +206,7 @@ It isn't in their repos. Grab the `.deb` from [umu-launcher's releases](https://
 <details>
 <summary><b>What does it change on my system?</b></summary>
 
-Only the packages `install.sh` installs. Everything else (the launcher, its menu entry, prefixes, art) lives in your home folder, and `./install.sh --uninstall` removes the launcher.
+Only the packages `install.sh` installs. Everything else (the launcher, its menu entry, prefixes, art) lives in your home folder. `./uninstall.sh` removes the launcher, and `./uninstall.sh --purge` removes its data too.
 </details>
 
 ## Build from source
