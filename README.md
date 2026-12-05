@@ -9,6 +9,7 @@
 Windows `.exe` games through Proton, native Linux games and your Steam library.<br>
 Found automatically, with cover art, launched with one click.
 
+[![Release](https://img.shields.io/github/v/release/hungrygamer9990/SimpleGamesLinux?label=release&color=66c0f4)](https://github.com/hungrygamer9990/SimpleGamesLinux/releases/latest)
 [![Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](#install)
 [![Proton](https://img.shields.io/badge/Proton-Experimental%20%C2%B7%20GE-1b2838?logo=steam&logoColor=white)](#how-it-runs-games)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-b7410e?logo=rust&logoColor=white)](#build-from-source)
@@ -25,24 +26,39 @@ Found automatically, with cover art, launched with one click.
 
 ## Install
 
+### Option 1: download it ready to run (fastest)
+
+Grab **`SimpleGamesLinux-v1.0-x86_64-linux.tar.gz`** from the [latest release](https://github.com/hungrygamer9990/SimpleGamesLinux/releases/latest), then:
+
+```bash
+tar xzf SimpleGamesLinux-v1.0-x86_64-linux.tar.gz
+cd SimpleGamesLinux-v1.0-x86_64-linux
+./install.sh
+```
+
+Nothing to compile, so it's done in seconds. Needs a 64-bit PC and glibc 2.28 or newer, which any distro from 2019 onwards has.
+
+### Option 2: build from source (updates with one command)
+
 ```bash
 git clone https://github.com/hungrygamer9990/SimpleGamesLinux.git
 cd SimpleGamesLinux
 ./install.sh
 ```
 
-Then open **SimpleGamesLinux** from your app menu.
+Either way, open **SimpleGamesLinux** from your app menu when it's done.
 
 `install.sh` runs as your normal user and asks for your password once, for system packages. It:
 
 1. Installs **Wine, winetricks, umu-launcher and Python** with your distro's package manager
-2. Installs **Rust** into `~/.cargo` if you don't already have 1.95 or newer
-3. **Builds** the launcher (a few minutes the first time)
-4. Adds it to your **app menu**
+2. From source only: installs **Rust** into `~/.cargo` if you don't already have 1.95 or newer, and **builds** the launcher (a few minutes the first time)
+3. Adds it to your **app menu**
 
 Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Pop!_OS), **Fedora** (Nobara) and **openSUSE**. To install without touching system packages, run `./install.sh --no-deps`.
 
 ## Update
+
+If you installed from source:
 
 ```bash
 cd SimpleGamesLinux
@@ -50,6 +66,8 @@ cd SimpleGamesLinux
 ```
 
 `update.sh` pulls the latest version from GitHub, shows what changed and rebuilds. If you already have the latest version, it says so and does nothing.
+
+If you installed a release download, get the newest one from [Releases](https://github.com/hungrygamer9990/SimpleGamesLinux/releases) and run its `./install.sh`. Your library and settings carry over.
 
 | Option | What it does |
 | --- | --- |
@@ -61,9 +79,10 @@ If SimpleGamesLinux is open while it updates, restart it to use the new version.
 ## Uninstall
 
 ```bash
-cd SimpleGamesLinux
 ./uninstall.sh
 ```
+
+Run it from the folder you installed from (the git clone or the unpacked release).
 
 This removes the launcher and its menu entry. Your library, each game's Windows prefix and your saves are kept, so reinstalling picks up where you left off.
 

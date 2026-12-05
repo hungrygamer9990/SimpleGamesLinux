@@ -1,6 +1,6 @@
 [package]
 name = "simplegameslinux"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A simple launcher for Windows (Proton/Wine) and Linux games"

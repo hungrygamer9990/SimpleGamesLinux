@@ -44,6 +44,13 @@ if [ "$MODE" = uninstall ]; then
     exec "$REPO/uninstall.sh"
 fi
 
+# From a release download the program is already built (no Cargo.toml, binary included):
+# nothing to compile, so no Rust and no build tools.
+PREBUILT=0
+if [ ! -f "$REPO/Cargo.toml" ] && [ -x "$REPO/$APP" ]; then
+    PREBUILT=1
+fi
+
 # ---------------------------------------------------------------- system packages
 
 PM=""
@@ -81,19 +88,22 @@ install_pkg() {
 
 if [ "$DEPS" = 1 ]; then
     if [ -z "$PM" ]; then
-        warn "Couldn't tell which package manager you use. Install these yourself: a C compiler, curl, wine, winetricks, python3."
+        warn "Couldn't tell which package manager you use. Install these yourself: wine, winetricks, python3 (and a C compiler and curl to build from source)."
     elif [ -z "$SUDO" ]; then
         warn "Neither sudo nor doas is available, so system packages are skipped."
     elif [ "$SUDO" = sudo ] && ! sudo -v; then
         warn "Couldn't get sudo access, so system packages are skipped. The launcher's Updates tab can install them later."
     else
-        # Build tools first, then what games need at runtime.
+        # What games need at runtime, plus build tools when compiling from source.
         case "$PM" in
-            pacman) PKGS=(base-devel curl wine winetricks umu-launcher python xdg-utils) ;;
-            apt)    PKGS=(build-essential curl ca-certificates wine winetricks python3 xdg-utils) ;;
-            dnf)    PKGS=(gcc curl wine winetricks umu-launcher python3 xdg-utils) ;;
-            zypper) PKGS=(gcc curl wine winetricks python3 xdg-utils) ;;
+            pacman) PKGS=(wine winetricks umu-launcher python xdg-utils); BUILD=(base-devel curl) ;;
+            apt)    PKGS=(wine winetricks python3 xdg-utils); BUILD=(build-essential curl ca-certificates) ;;
+            dnf)    PKGS=(wine winetricks umu-launcher python3 xdg-utils); BUILD=(gcc curl) ;;
+            zypper) PKGS=(wine winetricks python3 xdg-utils); BUILD=(gcc curl) ;;
         esac
+        if [ "$PREBUILT" = 0 ]; then
+            PKGS=("${BUILD[@]}" "${PKGS[@]}")
+        fi
         info "Installing system packages with $PM (you may be asked for your password)..."
         if [ "$PM" = apt ]; then $SUDO apt-get update || true; fi
         for p in "${PKGS[@]}"; do install_pkg "$p"; done
@@ -128,7 +138,7 @@ rust_ok() {
 
 RUST_VERSION=""
 find_rust
-if ! rust_ok; then
+if [ "$PREBUILT" = 0 ] && ! rust_ok; then
     RUSTUP=""
     if [ -x "$HOME/.cargo/bin/rustup" ]; then RUSTUP="$HOME/.cargo/bin/rustup"
     elif command -v rustup >/dev/null 2>&1; then RUSTUP="$(command -v rustup)"
@@ -149,12 +159,18 @@ fi
 
 # ---------------------------------------------------------------- build & install
 
-info "Building SimpleGamesLinux with Rust $RUST_VERSION (the first build takes a few minutes)..."
-"$CARGO" build --release --locked --manifest-path "$REPO/Cargo.toml"
+if [ "$PREBUILT" = 1 ]; then
+    BINARY="$REPO/$APP"
+    info "Using the included, already-built SimpleGamesLinux ($("$BINARY" --version 2>/dev/null || echo "unknown version"))."
+else
+    info "Building SimpleGamesLinux with Rust $RUST_VERSION (the first build takes a few minutes)..."
+    "$CARGO" build --release --locked --manifest-path "$REPO/Cargo.toml"
+    BINARY="$REPO/target/release/$APP"
+fi
 
 info "Installing..."
 # Copy then rename, so this works even while the launcher is open.
-install -Dm755 "$REPO/target/release/$APP" "$BIN_DIR/.$APP.new"
+install -Dm755 "$BINARY" "$BIN_DIR/.$APP.new"
 mv -f "$BIN_DIR/.$APP.new" "$BIN_DIR/$APP"
 install -Dm644 "$REPO/assets/$APP.svg" "$ICON_SVG"
 install -Dm644 "$REPO/assets/$APP.png" "$ICON_PNG"
@@ -185,4 +201,9 @@ esac
 if command -v pgrep >/dev/null 2>&1 && pgrep -x "${APP:0:15}" >/dev/null 2>&1; then
     echo "    SimpleGamesLinux is open: restart it to use the new version."
 fi
-echo "    To update later: cd \"$REPO\" && ./update.sh"
+if [ "$PREBUILT" = 1 ]; then
+    echo "    To update later: download the newest release from"
+    echo "    https://github.com/hungrygamer9990/SimpleGamesLinux/releases and run its install.sh"
+else
+    echo "    To update later: cd \"$REPO\" && ./update.sh"
+fi
