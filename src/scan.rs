@@ -4,13 +4,21 @@ use crate::model::{Game, GameKind, Source, clean_name, id_for_path, normalize, s
 use crate::paths::Paths;
 use crate::steam;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct ScanConfig {
     pub paths: Paths,
     pub steam_roots: Vec<PathBuf>,
     pub extra_dirs: Vec<PathBuf>,
     pub watch_downloads: bool,
+    /// Prefixes an installer is writing into right now; scanning them would add
+    /// half-installed games.
+    pub skip_prefixes: Vec<PathBuf>,
 }
+
+/// Files changed more recently than this are probably still downloading, unpacking or
+/// installing, so Downloads leaves them alone until they settle.
+pub const SETTLE_TIME: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
 pub struct ScanOutput {
@@ -72,14 +80,16 @@ pub fn scan(cfg: &ScanConfig) -> ScanOutput {
         prefixes.extend(subdirs(&bottles));
     }
     for p in prefixes {
-        if let Some(pfx) = wine_prefix_in(&p) {
+        if let Some(pfx) = wine_prefix_in(&p)
+            && !cfg.skip_prefixes.contains(&pfx)
+        {
             out.games.extend(scan_prefix(&pfx, Source::Scanned));
         }
     }
 
     // 4. Downloads.
     if cfg.watch_downloads {
-        out.downloads = scan_downloads(&cfg.paths.downloads());
+        out.downloads = scan_downloads(&cfg.paths.downloads(), SETTLE_TIME);
     }
 
     let mut seen = std::collections::HashSet::new();
@@ -89,10 +99,11 @@ pub fn scan(cfg: &ScanConfig) -> ScanOutput {
 
 /// Installers and games in Downloads: loose .exe files at the top, plus folders inside it
 /// (an unzipped game, a GOG installer with its .bin parts, folders of folders).
-pub fn scan_downloads(dir: &Path) -> Vec<DownloadFind> {
+/// Files changed within `min_age` are skipped (pass `Duration::ZERO` to see everything).
+pub fn scan_downloads(dir: &Path, min_age: Duration) -> Vec<DownloadFind> {
     let mut finds = Vec::new();
     for path in files_in(dir) {
-        if !has_ext(&path, "exe") {
+        if !has_ext(&path, "exe") || !settled(&path, min_age) {
             continue;
         }
         let stem = stem_lower(&path);
@@ -108,10 +119,26 @@ pub fn scan_downloads(dir: &Path) -> Vec<DownloadFind> {
     }
     let mut budget = 20_000usize; // stop walking enormous Downloads folders
     for sub in subdirs(dir) {
-        walk_download_folder(&sub, 1, &mut budget, &mut finds);
+        walk_download_folder(&sub, 1, min_age, &mut budget, &mut finds);
     }
     finds.sort_by(|a, b| a.path.cmp(&b.path));
     finds
+}
+
+/// True when neither the file nor its folder changed within `min_age`
+/// (a folder's time changes while files are being unpacked into it).
+fn settled(path: &Path, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    let old_enough = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|age| age >= min_age)
+    };
+    old_enough(path) && path.parent().is_none_or(old_enough)
 }
 
 /// How deep to look inside Downloads.
@@ -120,6 +147,7 @@ const DOWNLOADS_DEPTH: usize = 4;
 fn walk_download_folder(
     dir: &Path,
     depth: usize,
+    min_age: Duration,
     budget: &mut usize,
     finds: &mut Vec<DownloadFind>,
 ) {
@@ -141,7 +169,7 @@ fn walk_download_folder(
         })
         .collect();
     if !installers.is_empty() {
-        for path in installers {
+        for path in installers.into_iter().filter(|p| settled(p, min_age)) {
             finds.push(DownloadFind {
                 name: installer_or_file_name(path, dir),
                 is_installer: true,
@@ -165,6 +193,8 @@ fn walk_download_folder(
     if has_program {
         if let Some((exe, ty)) = best_executable(dir)
             && (ty == ExeType::Windows || looks_like_game_binary(&exe, dir))
+            && settled(&exe, min_age)
+            && settled(dir, min_age)
         {
             finds.push(DownloadFind {
                 path: exe,
@@ -178,7 +208,7 @@ fn walk_download_folder(
 
     // Otherwise it's a folder of folders: look inside.
     for sub in dirs {
-        walk_download_folder(&sub, depth + 1, budget, finds);
+        walk_download_folder(&sub, depth + 1, min_age, budget, finds);
     }
 }
 
@@ -733,7 +763,7 @@ mod tests {
         // Too deep to look.
         touch(&dl.join("a/b/c/d/e/Deep.exe"), 1000);
 
-        let finds = scan_downloads(&dl);
+        let finds = scan_downloads(&dl, Duration::ZERO);
         let summary: Vec<(String, bool, ExeType)> = finds
             .iter()
             .map(|f| (f.name.clone(), f.is_installer, f.ty))
@@ -750,6 +780,8 @@ mod tests {
             ]
         );
         assert_eq!(finds[5].path, game.join("CoolGame.exe"));
+        // Everything here was just written, so none of it has settled yet.
+        assert!(scan_downloads(&dl, Duration::from_secs(3600)).is_empty());
         let _ = fs::remove_dir_all(d);
     }
 
@@ -782,7 +814,7 @@ mod tests {
         );
         touch(&dl.join("Celeste.exe"), 1000);
         touch(&dl.join("notes.txt"), 10);
-        let finds = scan_downloads(&dl);
+        let finds = scan_downloads(&dl, Duration::ZERO);
         assert_eq!(finds.len(), 2);
         assert!(!finds[0].is_installer && finds[0].name == "Celeste");
         assert!(finds[1].is_installer && finds[1].name == "Hollow Knight");

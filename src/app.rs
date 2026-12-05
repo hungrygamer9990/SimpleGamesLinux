@@ -57,6 +57,17 @@ enum Tab {
     Settings,
 }
 
+/// An installer that's running.
+struct Install {
+    name: String,
+    prefix: PathBuf,
+    /// The folder the installer sits in, and what Downloads held when it started, so
+    /// files it unpacks next to itself don't turn into prompts afterwards.
+    folder: PathBuf,
+    downloads_before: HashSet<PathBuf>,
+    top_dirs_before: HashSet<PathBuf>,
+}
+
 struct AddDialog {
     path: String,
     name: String,
@@ -109,7 +120,7 @@ pub struct App {
     env: LaunchEnv,
     scanning: bool,
     running: HashMap<String, Instant>,
-    installing: Vec<String>,
+    installing: Vec<Install>,
     prompts: VecDeque<DownloadFind>,
     status: Option<(String, bool, Instant)>,
     ge_latest: Option<Result<proton::GeRelease, String>>,
@@ -303,6 +314,7 @@ impl App {
             steam_roots: self.steam_roots.clone(),
             extra_dirs: self.lib.settings.extra_scan_dirs.clone(),
             watch_downloads: self.lib.settings.watch_downloads,
+            skip_prefixes: self.installing.iter().map(|i| i.prefix.clone()).collect(),
         };
         self.spawn(move || Msg::Scanned(scan::scan(&cfg)));
     }
@@ -358,10 +370,11 @@ impl App {
 
     fn check_downloads(&mut self) {
         self.last_downloads_check = Instant::now();
-        if !self.lib.settings.watch_downloads {
+        // Paused while an installer runs: it may be unpacking files into Downloads.
+        if !self.lib.settings.watch_downloads || !self.installing.is_empty() {
             return;
         }
-        for f in scan::scan_downloads(&self.paths.downloads()) {
+        for f in scan::scan_downloads(&self.paths.downloads(), scan::SETTLE_TIME) {
             self.consider_download(f);
         }
     }
@@ -508,7 +521,17 @@ impl App {
         let cmd = launch::windows_command(&self.env, installer, &[], &prefix, &runner, &id);
         match cmd.and_then(|c| launch::spawn_logged(c, &log)) {
             Ok(mut child) => {
-                self.installing.push(name.to_string());
+                let downloads = self.paths.downloads();
+                self.installing.push(Install {
+                    name: name.to_string(),
+                    prefix: prefix.clone(),
+                    folder: installer.parent().unwrap_or(&downloads).to_path_buf(),
+                    downloads_before: scan::scan_downloads(&downloads, Duration::ZERO)
+                        .into_iter()
+                        .map(|f| f.path)
+                        .collect(),
+                    top_dirs_before: top_dirs(&downloads),
+                });
                 self.set_status(
                     format!("Installing {name} with {}. Finish the installer window; the game shows up here when it's done.", runner.label()),
                     false,
@@ -525,7 +548,13 @@ impl App {
     }
 
     fn on_installer_done(&mut self, prefix: PathBuf, name: String) {
-        self.installing.retain(|n| n != &name);
+        if let Some(pos) = self.installing.iter().position(|i| i.prefix == prefix) {
+            let install = self.installing.remove(pos);
+            self.forget_installer_leftovers(&install);
+        }
+        if self.installing.is_empty() {
+            self.check_downloads();
+        }
         let found = scan::scan_prefix(&prefix, Source::Installed);
         let mut added = Vec::new();
         for g in found {
@@ -549,6 +578,33 @@ impl App {
             );
         } else {
             self.set_status(format!("{name} is installed and in your library."), false);
+        }
+    }
+
+    /// Files that appeared in Downloads during an install, inside the installer's own
+    /// folder or in a folder it created, are its unpacked parts: never ask about them.
+    fn forget_installer_leftovers(&mut self, install: &Install) {
+        let downloads = self.paths.downloads();
+        let leftovers: Vec<PathBuf> = scan::scan_downloads(&downloads, Duration::ZERO)
+            .into_iter()
+            .map(|f| f.path)
+            .filter(|p| !install.downloads_before.contains(p))
+            .filter(|p| {
+                let in_installer_folder =
+                    install.folder != downloads && p.starts_with(&install.folder);
+                let in_new_folder = p
+                    .strip_prefix(&downloads)
+                    .ok()
+                    .and_then(|rel| rel.components().next())
+                    .map(|first| downloads.join(first))
+                    .is_some_and(|top| top.is_dir() && !install.top_dirs_before.contains(&top));
+                in_installer_folder || in_new_folder
+            })
+            .collect();
+        for p in leftovers {
+            self.prompts.retain(|f| f.path != p);
+            self.lib.asked_downloads.insert(p);
+            self.dirty = true;
         }
     }
 
@@ -694,9 +750,9 @@ impl App {
                 ui.label("Scanning for games…");
                 ui.separator();
             }
-            for name in &self.installing {
+            for install in &self.installing {
                 ui.spinner();
-                ui.label(format!("Installing {name}"));
+                ui.label(format!("Installing {}", install.name));
                 ui.separator();
             }
             if !self.running.is_empty() {
@@ -1197,7 +1253,8 @@ impl App {
             self.add_dialog(ctx);
         } else if self.props.is_some() {
             self.props_dialog(ctx);
-        } else if !self.prompts.is_empty() {
+        } else if !self.prompts.is_empty() && self.installing.is_empty() {
+            // Wait until installers finish before asking about anything new.
             self.download_prompt(ctx);
         }
     }
@@ -1757,6 +1814,18 @@ fn suggest_name(path: &Path) -> String {
         }
     }
     clean_name(&path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// The folders directly inside `dir`.
+fn top_dirs(dir: &Path) -> HashSet<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn initials(name: &str) -> String {
