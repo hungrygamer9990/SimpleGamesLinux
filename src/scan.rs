@@ -362,7 +362,9 @@ pub fn best_executable(dir: &Path) -> Option<(PathBuf, ExeType)> {
                 score += 10.0;
             }
             if name == "start.sh" {
-                score += 60.0; // GOG's Linux launcher script
+                // GOG's Linux launcher. At the top of the folder it's always the way in,
+                // even though the real binary (in game/) matches the folder name better.
+                score += if depth == 0 { 200.0 } else { 60.0 };
             }
             if name.ends_with(".sh") && name != "start.sh" {
                 score -= 20.0;
@@ -516,6 +518,11 @@ mod tests {
         touch(&gog.join("start.sh"), 3000);
         fs::set_permissions(gog.join("start.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(best_executable(&gog).unwrap().0, gog.join("start.sh"));
+        let gog2 = d.join("Neon Drift");
+        elf(&gog2.join("game/NeonDrift"));
+        touch(&gog2.join("start.sh"), 30);
+        fs::set_permissions(gog2.join("start.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(best_executable(&gog2).unwrap().0, gog2.join("start.sh"));
 
         assert!(best_executable(&d.join("missing")).is_none());
         let _ = fs::remove_dir_all(d);

@@ -1,8 +1,27 @@
-<p align="center"><img src="assets/simplegameslinux.svg" width="96" alt=""></p>
+<div align="center">
+
+<img src="assets/simplegameslinux.svg" width="104" alt="SimpleGamesLinux icon">
 
 # SimpleGamesLinux
 
-A simple launcher for all your games on Linux: Windows `.exe` games through Proton or Wine, native Linux games and your Steam library, in one place. It finds your games, sets up the software they need and grabs cover art for them.
+**Every game on your Linux PC, in one library.**
+
+Windows `.exe` games through Proton, native Linux games and your Steam library.<br>
+Found automatically, with cover art, launched with one click.
+
+[![Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](#install)
+[![Proton](https://img.shields.io/badge/Proton-Experimental%20%C2%B7%20GE-1b2838?logo=steam&logoColor=white)](#how-it-runs-games)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-b7410e?logo=rust&logoColor=white)](#build-from-source)
+
+[Install](#install) · [Features](#features) · [Screenshots](#screenshots) · [How it runs games](#how-it-runs-games) · [FAQ](#faq)
+
+<br>
+
+<img src="docs/screenshots/library.png" alt="The SimpleGamesLinux library: a grid of game covers, one game running" width="880">
+
+<sub>The games in these screenshots are made up for the demo.</sub>
+
+</div>
 
 ## Install
 
@@ -12,41 +31,165 @@ cd SimpleGamesLinux
 ./install.sh
 ```
 
-That's it. Open **SimpleGamesLinux** from your app menu.
+Then open **SimpleGamesLinux** from your app menu.
 
-`install.sh` works out your distro (Arch, Debian/Ubuntu, Fedora or openSUSE) and installs Wine, winetricks, umu-launcher and Python with your package manager. If it needs to, it also installs Rust into `~/.cargo`. Then it builds the launcher and adds it to your app menu. Run it as your normal user. It asks for your password when it needs it.
+`install.sh` runs as your normal user and asks for your password once, for system packages. It:
 
-| Command | What it does |
+1. Installs **Wine, winetricks, umu-launcher and Python** with your distro's package manager
+2. Installs **Rust** into `~/.cargo` if you don't already have 1.95 or newer
+3. **Builds** the launcher (a few minutes the first time)
+4. Adds it to your **app menu**
+
+Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Pop!_OS), **Fedora** (Nobara) and **openSUSE**.
+
+| To... | Run |
 | --- | --- |
-| `git pull && ./install.sh` | Update to the latest version |
-| `./install.sh --no-deps` | Install without touching system packages |
-| `./install.sh --uninstall` | Remove the launcher (your library and prefixes stay) |
+| Update | `git pull && ./install.sh` |
+| Install without touching system packages | `./install.sh --no-deps` |
+| Uninstall (keeps your library and saves) | `./install.sh --uninstall` |
 
-## What it does
+## Features
 
-- **Finds your games.** On start (or when you press Scan) it looks in `~/Games`, `~/GOG Games`, Lutris/Heroic folders, `~/.wine`, Bottles prefixes and your Steam libraries, plus any folders you add in Settings.
-- **Watches Downloads.** When a new `setup*.exe` or installer appears in Downloads, it asks once: *Install?* If you say yes, the installer runs in its own Windows prefix and the game lands in your library when it's done. Other `.exe` files get an "Add to library?" prompt. Either way you're asked only once per file.
-- **Runs anything.** Add any Windows `.exe` or Linux program (binary, AppImage, `.sh`) with **Add game**.
-- **Uses Proton Experimental by default** for Windows games, if Steam has it installed. Otherwise it uses the newest GE-Proton, and Wine after that. You can pick a different tool for each game in its Properties.
-- **Updates tab.** Install or update Proton Experimental through Steam, download the latest GE-Proton with one click (checksum-verified), remove old versions, and install missing system packages.
-- **Cover art.** It looks the game up on the Steam store by name. If nothing matches, it uses an icon or cover image in the game's folder, then the icon inside the `.exe`. Right-click a game to pick your own art.
-- **Per-game extras.** Right-click → Properties for launch options, winetricks (DirectX, .NET, Visual C++), the game's log, and its folder.
-- Tracks how long you've played each game.
+<table>
+<tr>
+<td width="50%" valign="top">
 
-## Good to know
+### 🔎 Finds your games
+Scans `~/Games`, `~/GOG Games`, Lutris and Heroic folders, `~/.wine`, Bottles and every Steam library. It picks out each game's real executable and skips uninstallers, crash reporters and redistributables.
 
-- Each Windows game gets its own prefix in `~/.local/share/simplegameslinux/prefixes/`, so one game's fixes never break another. Games found inside an existing prefix (`~/.wine`, Bottles, Lutris) keep using that prefix.
-- If [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) is installed, Proton runs inside Steam's runtime, the same way Steam runs it. That's the most reliable way to use Proton Experimental outside Steam. On Debian/Ubuntu it isn't in the repos; get it from its releases page.
-- Proton Experimental is only distributed through Steam. Without Steam, use GE-Proton from the Updates tab.
-- Logs from each game's last run are in `~/.local/share/simplegameslinux/logs/`.
+</td>
+<td width="50%" valign="top">
 
-## Building by hand
+### 📥 Watches your Downloads
+Download a `setup.exe` and it asks once: **Install?** The installer runs in its own Windows prefix, and the game appears in your library when it finishes. Other `.exe` files get an *Add to library?* prompt.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🍷 Proton Experimental by default
+Windows games run with Valve's newest Proton, through [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) when it's installed, the same way Steam runs it. You can switch any game to GE-Proton, another Proton build or Wine.
+
+</td>
+<td valign="top">
+
+### ⬆️ One-click Proton updates
+The **Updates** tab updates Proton Experimental through Steam, downloads the newest GE-Proton (checksum-verified) and removes old builds. It also installs any missing system packages.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🖼️ Cover art, automatically
+It looks each game up on the Steam store by name. If that doesn't find it, it uses a cover or icon from the game's folder, then the icon inside the `.exe`. Right-click a game to choose your own.
+
+</td>
+<td valign="top">
+
+### ⚙️ Per-game control
+Launch options, which Proton to use, **winetricks** for DirectX, .NET and Visual C++, the game's log and folder, and playtime tracking, all under right-click → Properties.
+
+</td>
+</tr>
+</table>
+
+## Screenshots
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/install-prompt.png" alt="Prompt offering to install a setup .exe found in Downloads"></td>
+<td width="50%"><img src="docs/screenshots/properties.png" alt="Game properties: name, launch options, Proton version, winetricks"></td>
+</tr>
+<tr>
+<td align="center"><sub><b>An installer shows up in Downloads.</b> One click installs it into its own prefix.</sub></td>
+<td align="center"><sub><b>Properties.</b> Launch options, Proton version, winetricks, logs.</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/updates.png" alt="Updates tab: Proton Experimental, GE-Proton, installed versions, system packages"></td>
+<td><img src="docs/screenshots/settings.png" alt="Settings tab: default compatibility tool, scan options, folders"></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Updates.</b> Proton Experimental, GE-Proton and system packages.</sub></td>
+<td align="center"><sub><b>Settings.</b> Default Proton, scanning and where files are kept.</sub></td>
+</tr>
+</table>
+
+## How it runs games
+
+| Game | How it's launched |
+| --- | --- |
+| Windows `.exe` | Proton Experimental → newest GE-Proton → any Proton → Wine, whichever is installed first in that order (or the one you pick) |
+| Linux binary, AppImage or `.sh` | Run directly from its own folder (GOG's `start.sh` is used when present) |
+| Steam game | Handed to Steam, so your Steam settings apply |
+
+- **One prefix per game.** Each Windows game gets its own prefix in `~/.local/share/simplegameslinux/prefixes/`, so one game's tweaks can't break another. Games found inside an existing prefix (`~/.wine`, Bottles, Lutris) keep using that one.
+- **Logs for every run.** Each launch of a non-Steam game writes a log you can open from Properties.
+
+| What | Where |
+| --- | --- |
+| Library and settings | `~/.local/share/simplegameslinux/library.json` |
+| Windows prefixes | `~/.local/share/simplegameslinux/prefixes/` |
+| Game logs | `~/.local/share/simplegameslinux/logs/` |
+| Cover art | `~/.cache/simplegameslinux/art/` |
+| GE-Proton downloads | Steam's `compatibilitytools.d` (so Steam can use them too) |
+
+## FAQ
+
+<details>
+<summary><b>Do I need Steam?</b></summary>
+
+No. Proton Experimental only comes through Steam, so without Steam, download GE-Proton from the **Updates** tab and games use that instead. If you have neither, games run with Wine.
+</details>
+
+<details>
+<summary><b>A game won't start. What now?</b></summary>
+
+Right-click it → **Properties** → **Open log** to see what went wrong. Common fixes:
+- Pick a different Proton version under **Run with**. GE-Proton often fixes games that Proton Experimental doesn't.
+- Use **Winetricks** to install what the game is missing (`vcrun2022`, `d3dcompiler_47`, `dotnet48`...).
+- Install umu-launcher (**Updates** tab) so Proton runs in Steam's runtime.
+</details>
+
+<details>
+<summary><b>A game is missing from my library.</b></summary>
+
+Press **Scan**, add its folder under **Settings → Your extra folders**, or use **Add game** to pick its `.exe` or Linux binary directly.
+</details>
+
+<details>
+<summary><b>It picked the wrong cover art.</b></summary>
+
+Right-click the game → **Choose cover art…** to use any image, or rename the game in Properties and it looks again.
+</details>
+
+<details>
+<summary><b>Arch: wine didn't install.</b></summary>
+
+Arch's `wine` package needs the `[multilib]` repo. Enable it in `/etc/pacman.conf` and run `./install.sh` again. Proton works without it.
+</details>
+
+<details>
+<summary><b>umu-launcher isn't available on Debian/Ubuntu.</b></summary>
+
+It isn't in their repos. Grab the `.deb` from [umu-launcher's releases](https://github.com/Open-Wine-Components/umu-launcher/releases). Without it, Proton still runs directly.
+</details>
+
+<details>
+<summary><b>What does it change on my system?</b></summary>
+
+Only the packages `install.sh` installs. Everything else (the launcher, its menu entry, prefixes, art) lives in your home folder, and `./install.sh --uninstall` removes the launcher.
+</details>
+
+## Build from source
 
 Needs Rust 1.95 or newer.
 
 ```bash
 cargo build --release
 ./target/release/simplegameslinux
+cargo test
 ```
 
-`cargo test` runs the unit tests.
+Written in Rust with [egui](https://github.com/emilk/egui).

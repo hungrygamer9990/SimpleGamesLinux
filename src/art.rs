@@ -182,13 +182,39 @@ fn save_image_from(url: &str, base: &Path) -> Option<PathBuf> {
     Some(dest)
 }
 
+/// Subfolder names that hold a game's binaries rather than being the game's folder.
+const GENERIC_SUBDIRS: &[&str] = &[
+    "bin", "bin32", "bin64", "game", "binaries", "win64", "win32", "x64", "x86", "x86_64", "amd64",
+    "linux", "linux64", "windows", "release", "app", "data",
+];
+
 /// An image file in the game's folder that looks like its art or icon.
 fn local_image(dir: &Path, game_name: &str) -> Option<PathBuf> {
     let name = normalize(game_name);
     let mut best: Option<(i32, u64, PathBuf)> = None;
-    let mut dirs = vec![dir.to_path_buf()];
-    for sub in ["icons", "Icons", "icon", "res", "resources"] {
-        dirs.push(dir.join(sub));
+    // The exe's folder, plus its parents while the exe sits in a generic subfolder
+    // (game/, bin/, Binaries/Win64): the art is usually at the game's top folder.
+    let mut bases = vec![dir.to_path_buf()];
+    let mut current = dir;
+    while bases.len() < 4 {
+        let name = current
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        match current.parent() {
+            Some(parent) if GENERIC_SUBDIRS.contains(&name.as_str()) => {
+                bases.push(parent.to_path_buf());
+                current = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut dirs = Vec::new();
+    for base in bases {
+        for sub in ["", "icons", "Icons", "icon", "res", "resources"] {
+            dirs.push(base.join(sub));
+        }
     }
     for d in dirs {
         let Ok(entries) = std::fs::read_dir(&d) else {
@@ -356,6 +382,12 @@ mod tests {
         );
         std::fs::write(d.join("cover.jpg"), b"x").unwrap();
         assert_eq!(local_image(&d, "Some Game").unwrap(), d.join("cover.jpg"));
+        // Art at the game root is found when the exe sits in a subfolder.
+        std::fs::create_dir_all(d.join("game/bin")).unwrap();
+        assert_eq!(
+            local_image(&d.join("game/bin"), "Some Game").unwrap(),
+            d.join("cover.jpg")
+        );
 
         // A real image round-trips through import_image as PNG.
         let png = d.join("logo.bmp");
