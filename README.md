@@ -208,6 +208,8 @@ It isn't in their repos. Grab the `.deb` from [umu-launcher's releases](https://
 
 Only the packages `install.sh` installs. Everything else (the launcher, its menu entry, prefixes, art) lives in your home folder. `./uninstall.sh` removes the launcher, and `./uninstall.sh --purge` removes its data too.
 </details>
+Note Early Builds are AI gen but going forward are coded by humans 
+I plan to add a fortnight install checklist to get computers ready to play fortnight as well as native mod support. 
 
 ## Build from source
 
