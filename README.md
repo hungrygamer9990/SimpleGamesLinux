@@ -50,11 +50,12 @@ Either way, open **SimpleGamesLinux** from your app menu when it's done.
 
 `install.sh` runs as your normal user and asks for your password once, for system packages. It:
 
-1. Installs **Wine, winetricks, umu-launcher and Python** with your distro's package manager
+1. Installs **Wine, winetricks and Python** with your distro's package manager, plus **umu-launcher** on Arch and Fedora (Debian, Ubuntu and openSUSE don't package it; see the FAQ)
 2. From source only: installs **Rust** into `~/.cargo` if you don't already have 1.95 or newer, and **builds** the launcher (a few minutes the first time)
 3. Adds it to your **app menu**
+4. Downloads **Proton-CachyOS** (Valve's Proton Experimental, built by CachyOS) when umu-launcher is installed, or **GE-Proton** when it isn't, so Windows games work right away
 
-Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Pop!_OS), **Fedora** (Nobara) and **openSUSE**. To install without touching system packages, run `./install.sh --no-deps`.
+Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Pop!_OS), **Fedora** (Nobara) and **openSUSE**. To install without touching system packages, run `./install.sh --no-deps`. To skip the Proton download, add `--no-proton`.
 
 ## Update
 
@@ -115,13 +116,13 @@ Download a `setup.exe` and it asks once: **Install?** The installer runs in its 
 <td valign="top">
 
 ### 🍷 Proton Experimental by default
-Windows games run with Valve's newest Proton, through [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) when it's installed, the same way Steam runs it. You can switch any game to GE-Proton, another Proton build or Wine.
+Windows games run with Valve's newest Proton, through [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) when it's installed, the same way Steam runs it. No Steam? [Proton-CachyOS](https://github.com/CachyOS/proton-cachyos), a build of the same Proton Experimental, is downloaded for you. You can switch any game to GE-Proton, another Proton build or Wine.
 
 </td>
 <td valign="top">
 
 ### ⬆️ One-click Proton updates
-The **Updates** tab updates Proton Experimental through Steam, downloads the newest GE-Proton (checksum-verified) and removes old builds. It also installs any missing system packages.
+The **Updates** tab updates Proton Experimental through Steam, downloads the newest Proton-CachyOS and GE-Proton (checksum-verified) and removes old builds. It also installs any missing system packages.
 
 </td>
 </tr>
@@ -166,11 +167,12 @@ Launch options, which Proton to use, **winetricks** for DirectX, .NET and Visual
 
 | Game | How it's launched |
 | --- | --- |
-| Windows `.exe` | Proton Experimental → newest GE-Proton → any Proton → Wine, whichever is installed first in that order (or the one you pick) |
+| Windows `.exe` | Proton Experimental → newest Proton-CachyOS (needs umu-launcher) → newest GE-Proton → any Proton → Wine, whichever is installed first in that order (or the one you pick) |
 | Linux binary, AppImage or `.sh` | Run directly from its own folder (GOG's `start.sh` is used when present) |
 | Steam game | Handed to Steam, so your Steam settings apply |
 
 - **One prefix per game.** Each Windows game gets its own prefix in `~/.local/share/simplegameslinux/prefixes/`, so one game's tweaks can't break another. Games found inside an existing prefix (`~/.wine`, Bottles, Lutris) keep using that one.
+- **Brings your saves along.** After a Windows game's first run, it looks for that game's saves in your other prefixes (Steam's Proton, `~/.wine`, Bottles, Lutris, Heroic), matching folders by the game's name or its developer, and offers to copy them over. Anything already there is kept as a backup. **Properties → Find saves** searches again any time.
 - **Logs for every run.** Each launch of a non-Steam game writes a log you can open from Properties.
 
 | What | Where |
@@ -179,14 +181,14 @@ Launch options, which Proton to use, **winetricks** for DirectX, .NET and Visual
 | Windows prefixes | `~/.local/share/simplegameslinux/prefixes/` |
 | Game logs | `~/.local/share/simplegameslinux/logs/` |
 | Cover art | `~/.cache/simplegameslinux/art/` |
-| GE-Proton downloads | Steam's `compatibilitytools.d` (so Steam can use them too) |
+| Proton-CachyOS and GE-Proton downloads | Steam's `compatibilitytools.d` (so Steam can use them too) |
 
 ## FAQ
 
 <details>
 <summary><b>Do I need Steam?</b></summary>
 
-No. Proton Experimental only comes through Steam, so without Steam, download GE-Proton from the **Updates** tab and games use that instead. If you have neither, games run with Wine.
+No. Proton Experimental only comes through Steam, so without Steam the launcher uses Proton-CachyOS (the same Proton, built by CachyOS) or GE-Proton, both downloaded from the **Updates** tab, and `install.sh` downloads one for you. If you have none of them, games run with Wine.
 </details>
 
 <details>
@@ -219,7 +221,7 @@ Arch's `wine` package needs the `[multilib]` repo. Enable it in `/etc/pacman.con
 <details>
 <summary><b>umu-launcher isn't available on Debian/Ubuntu.</b></summary>
 
-It isn't in their repos. Grab the `.deb` from [umu-launcher's releases](https://github.com/Open-Wine-Components/umu-launcher/releases). Without it, Proton still runs directly.
+It isn't in their repos. Grab the `.deb` from [umu-launcher's releases](https://github.com/Open-Wine-Components/umu-launcher/releases). Without it, GE-Proton and Steam's Proton still run directly, but Proton-CachyOS isn't used by default because it's built for Steam's runtime, which umu provides.
 </details>
 
 <details>

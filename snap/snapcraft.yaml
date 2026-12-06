@@ -15,7 +15,7 @@ website: https://github.com/hungrygamer9990/SimpleGamesLinux
 source-code: https://github.com/hungrygamer9990/SimpleGamesLinux
 issues: https://github.com/hungrygamer9990/SimpleGamesLinux/issues
 contact: https://github.com/hungrygamer9990/SimpleGamesLinux/issues
-# license: MIT        # uncomment and set once you add a LICENSE file
+license: GPL-3.0-or-later
 
 grade: stable
 # Classic: the launcher runs the Wine, Proton, umu-run, winetricks and Steam

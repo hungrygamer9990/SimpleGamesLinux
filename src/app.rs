@@ -5,7 +5,8 @@ use crate::deps;
 use crate::launch::{self, LaunchEnv};
 use crate::model::*;
 use crate::paths::Paths;
-use crate::proton::{self, ProtonInstall, ProtonKind, Resolved};
+use crate::proton::{self, Flavor, ProtonInstall, ProtonKind, Resolved};
+use crate::saves::{self, SaveCandidate};
 use crate::scan::{self, DownloadFind, ExeType};
 use crate::steam;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Vec2};
@@ -26,9 +27,9 @@ const CARD_IMG_H: f32 = 240.0;
 enum Msg {
     Scanned(scan::ScanOutput),
     Art(String, Option<PathBuf>),
-    GeLatest(Result<proton::GeRelease, String>),
-    GeProgress(u64, u64),
-    GeInstalled(Result<PathBuf, String>),
+    Latest(Flavor, Result<proton::Release, String>),
+    Progress(Flavor, u64, u64),
+    Installed(Flavor, Result<PathBuf, String>),
     ProtonRemoved(Result<String, String>),
     Exited {
         id: String,
@@ -41,6 +42,16 @@ enum Msg {
     },
     DepsDone(Result<(), String>),
     Picked(Pick, Option<PathBuf>),
+    SavesFound {
+        id: String,
+        /// Searched by itself after the first run (stay quiet if nothing turns up).
+        auto: bool,
+        found: Vec<SaveCandidate>,
+    },
+    SavesImported {
+        id: String,
+        result: Result<u64, String>,
+    },
 }
 
 #[derive(Clone)]
@@ -55,6 +66,21 @@ enum Tab {
     Library,
     Updates,
     Settings,
+}
+
+/// The newest release of a downloadable Proton, and any download in progress.
+#[derive(Default)]
+struct ReleaseState {
+    latest: Option<Result<proton::Release, String>>,
+    checking: bool,
+    progress: Option<(u64, u64)>,
+}
+
+/// Saves found for a game in other prefixes, waiting for the user to pick.
+struct SavePrompt {
+    id: String,
+    found: Vec<SaveCandidate>,
+    selected: Vec<bool>,
 }
 
 /// An installer that's running.
@@ -123,9 +149,12 @@ pub struct App {
     installing: Vec<Install>,
     prompts: VecDeque<DownloadFind>,
     status: Option<(String, bool, Instant)>,
-    ge_latest: Option<Result<proton::GeRelease, String>>,
-    ge_checking: bool,
-    ge_progress: Option<(u64, u64)>,
+    releases: HashMap<Flavor, ReleaseState>,
+    /// Set on first start with no Proton at all: install this one once its release is known.
+    auto_install: Option<Flavor>,
+    save_prompt: Option<SavePrompt>,
+    /// Games whose saves are being searched for or copied right now.
+    saves_busy: HashSet<String>,
     deps_busy: bool,
     confirm_remove_proton: Option<String>,
     add: Option<AddDialog>,
@@ -183,9 +212,10 @@ impl App {
             installing: Vec::new(),
             prompts: VecDeque::new(),
             status: None,
-            ge_latest: None,
-            ge_checking: false,
-            ge_progress: None,
+            releases: HashMap::new(),
+            auto_install: None,
+            save_prompt: None,
+            saves_busy: HashSet::new(),
             deps_busy: false,
             confirm_remove_proton: None,
             add: None,
@@ -204,6 +234,13 @@ impl App {
         }
         if app.lib.settings.scan_on_start || app.lib.games.is_empty() {
             app.start_scan();
+        }
+        // First start with no Proton anywhere (snap installs never run install.sh):
+        // download one so Windows games work out of the box.
+        if app.protons.is_empty() && !app.lib.settings.proton_setup_done {
+            let flavor = Flavor::preferred(app.env.umu.is_some());
+            app.auto_install = Some(flavor);
+            app.check_release(flavor);
         }
         app
     }
@@ -231,6 +268,7 @@ impl App {
             &self.lib.settings.default_runner,
             &self.protons,
             self.wine_available(),
+            self.env.umu.is_some(),
         )
     }
 
@@ -490,7 +528,16 @@ impl App {
         };
         g.playtime_secs += secs;
         let name = g.name.clone();
+        // After a Windows game's first run its prefix exists, so saves from other
+        // prefixes can be offered (once, by itself; Properties → Find saves any time).
+        let look_for_saves = !g.saves_checked && matches!(g.kind, GameKind::Windows { .. });
+        if look_for_saves {
+            g.saves_checked = true;
+        }
         self.dirty = true;
+        if look_for_saves {
+            let _ = self.find_saves(&id, true);
+        }
         if code != Some(0) && secs < 15 {
             self.set_status(
                 format!(
@@ -504,6 +551,171 @@ impl App {
                 format!("{name} closed after {}.", fmt_duration(secs)),
                 false,
             );
+        }
+    }
+
+    // ---------- saves from other prefixes ----------
+
+    /// Looks for the game's saves in other Wine/Proton prefixes in the background.
+    /// Errors are for the Properties dialog; `auto` searches stay quiet.
+    fn find_saves(&mut self, id: &str, auto: bool) -> Result<(), String> {
+        let Some(game) = self.lib.get(id) else {
+            return Err("That game isn't in your library anymore.".into());
+        };
+        let (GameKind::Windows { exe, prefix }, false) = (&game.kind, self.saves_busy.contains(id))
+        else {
+            return Ok(());
+        };
+        if !prefix.join("drive_c").is_dir() {
+            return Err("Start the game once first so its Windows prefix gets created, then look for saves.".into());
+        }
+        let req = saves::SearchRequest {
+            name: game.name.clone(),
+            exe: exe.clone(),
+            prefix: prefix.clone(),
+        };
+        let names: HashMap<String, String> = self
+            .lib
+            .games
+            .iter()
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect();
+        let paths = self.paths.clone();
+        let roots = self.steam_roots.clone();
+        let extra = self.lib.settings.extra_scan_dirs.clone();
+        let id = id.to_string();
+        self.saves_busy.insert(id.clone());
+        if !auto {
+            self.set_status(
+                format!(
+                    "Looking for {}'s saves in your other Wine and Proton prefixes…",
+                    req.name
+                ),
+                false,
+            );
+        }
+        self.spawn(move || {
+            let others = saves::other_prefixes(&paths, &roots, &names, &extra);
+            Msg::SavesFound {
+                id,
+                auto,
+                found: saves::find(&req, &others),
+            }
+        });
+        Ok(())
+    }
+
+    fn on_saves_found(&mut self, id: String, auto: bool, found: Vec<SaveCandidate>) {
+        self.saves_busy.remove(&id);
+        let name = self
+            .lib
+            .get(&id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        if found.is_empty() {
+            if !auto {
+                self.set_status(
+                    format!(
+                        "No saves for {name} turned up in your other Wine and Proton prefixes."
+                    ),
+                    false,
+                );
+            }
+            return;
+        }
+        if self.save_prompt.is_some() {
+            return;
+        }
+        self.save_prompt = Some(SavePrompt {
+            id,
+            selected: saves::default_selection(&found),
+            found,
+        });
+    }
+
+    fn save_dialog(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.save_prompt.as_mut() else {
+            return;
+        };
+        let name = self
+            .lib
+            .get(&prompt.id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let running = self.running.contains_key(&prompt.id);
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("save-prompt")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new(format!("Saves for {name} found")).size(18.0).strong());
+            ui.add_space(4.0);
+            ui.label("These look like this game's saves, left in other Wine or Proton setups. Copy the ones you want into the game's own prefix:");
+            ui.add_space(6.0);
+            for (c, on) in prompt.found.iter().zip(prompt.selected.iter_mut()) {
+                ui.horizontal(|ui| {
+                    ui.checkbox(on, RichText::new(&c.prefix_label).strong());
+                });
+                ui.indent(c.source.display().to_string(), |ui| {
+                    ui.add(egui::Label::new(RichText::new(c.rel.display().to_string()).small()).truncate());
+                    ui.label(RichText::new(format!(
+                        "{} file{} · {} · last changed {}",
+                        c.files,
+                        if c.files == 1 { "" } else { "s" },
+                        fmt_size(c.bytes),
+                        fmt_date(c.modified)
+                    )).small().weak());
+                });
+                ui.add_space(2.0);
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Anything already at the same spot in this game's prefix is kept, renamed to \"… .before-import-…\" next to it.").small().weak());
+            if running {
+                ui.label(RichText::new(format!("Close {name} first: it could overwrite the imported saves.")).color(ERROR));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let any = prompt.selected.iter().any(|s| *s);
+                if ui.add_enabled(any && !running, egui::Button::new(RichText::new("Import selected").strong())).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Not now").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(true) => {
+                let prompt = self.save_prompt.take().unwrap();
+                let picked: Vec<SaveCandidate> = prompt
+                    .found
+                    .into_iter()
+                    .zip(prompt.selected)
+                    .filter_map(|(c, on)| on.then_some(c))
+                    .collect();
+                // Two picks for the same spot would overwrite each other; the first
+                // (best match) wins.
+                let mut spots = HashSet::new();
+                let picked: Vec<SaveCandidate> = picked
+                    .into_iter()
+                    .filter(|c| spots.insert(c.dest.clone()))
+                    .collect();
+                let id = prompt.id;
+                self.saves_busy.insert(id.clone());
+                self.spawn(move || {
+                    let mut copied = 0;
+                    for c in &picked {
+                        match saves::import(c) {
+                            Ok(n) => copied += n,
+                            Err(e) => return Msg::SavesImported { id, result: Err(e) },
+                        }
+                    }
+                    Msg::SavesImported {
+                        id,
+                        result: Ok(copied),
+                    }
+                });
+            }
+            Some(false) => self.save_prompt = None,
+            None => {}
         }
     }
 
@@ -618,26 +830,54 @@ impl App {
                     self.art_pending.remove(&id);
                     self.set_art(&id, art);
                 }
-                Msg::GeLatest(r) => {
-                    self.ge_checking = false;
-                    if let Err(e) = &r {
-                        self.set_status(format!("Couldn't check for GE-Proton updates: {e}"), true);
+                Msg::Latest(flavor, r) => {
+                    let state = self.releases.entry(flavor).or_default();
+                    state.checking = false;
+                    state.latest = Some(r.clone());
+                    match r {
+                        Err(e) => {
+                            self.auto_install = None;
+                            self.set_status(
+                                format!("Couldn't check for {} updates: {e}", flavor.label()),
+                                true,
+                            );
+                        }
+                        Ok(rel) if self.auto_install == Some(flavor) => {
+                            self.auto_install = None;
+                            self.set_status(
+                                format!(
+                                    "No Proton found, so downloading {} ({} MB) for your Windows games. Progress is in the Updates tab.",
+                                    rel.tag,
+                                    rel.size / 1_048_576
+                                ),
+                                false,
+                            );
+                            self.install_release(rel);
+                        }
+                        Ok(_) => {}
                     }
-                    self.ge_latest = Some(r);
                 }
-                Msg::GeProgress(done, total) => self.ge_progress = Some((done, total)),
-                Msg::GeInstalled(r) => {
-                    self.ge_progress = None;
+                Msg::Progress(flavor, done, total) => {
+                    self.releases.entry(flavor).or_default().progress = Some((done, total));
+                }
+                Msg::Installed(flavor, r) => {
+                    self.releases.entry(flavor).or_default().progress = None;
                     self.refresh_tools();
                     match r {
-                        Ok(dir) => self.set_status(
-                            format!(
-                                "Installed {}.",
-                                dir.file_name().unwrap_or_default().to_string_lossy()
-                            ),
-                            false,
-                        ),
-                        Err(e) => self.set_status(format!("GE-Proton install failed: {e}"), true),
+                        Ok(dir) => {
+                            self.lib.settings.proton_setup_done = true;
+                            self.dirty = true;
+                            self.set_status(
+                                format!(
+                                    "Installed {}.",
+                                    dir.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                                false,
+                            )
+                        }
+                        Err(e) => {
+                            self.set_status(format!("{} install failed: {e}", flavor.label()), true)
+                        }
                     }
                 }
                 Msg::ProtonRemoved(r) => {
@@ -658,6 +898,27 @@ impl App {
                     }
                 }
                 Msg::Picked(pick, path) => self.on_picked(pick, path),
+                Msg::SavesFound { id, auto, found } => self.on_saves_found(id, auto, found),
+                Msg::SavesImported { id, result } => {
+                    self.saves_busy.remove(&id);
+                    let name = self
+                        .lib
+                        .get(&id)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default();
+                    match result {
+                        Ok(n) => self.set_status(
+                            format!(
+                                "Imported {n} save file{} into {name}'s prefix.",
+                                if n == 1 { "" } else { "s" }
+                            ),
+                            false,
+                        ),
+                        Err(e) => {
+                            self.set_status(format!("Couldn't import {name}'s saves: {e}"), true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -921,8 +1182,11 @@ impl App {
     }
 
     fn updates_tab(&mut self, ui: &mut egui::Ui) {
-        if self.ge_latest.is_none() && !self.ge_checking {
-            self.check_ge();
+        for flavor in Flavor::ALL {
+            let state = self.releases.entry(flavor).or_default();
+            if state.latest.is_none() && !state.checking {
+                self.check_release(flavor);
+            }
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(760.0);
@@ -948,58 +1212,14 @@ impl App {
                         }
                     }
                     (None, true) => {
-                        ui.label(RichText::new("Steam isn't installed, so Proton Experimental isn't available. GE-Proton below works without Steam.").color(ERROR));
+                        ui.label(RichText::new("Steam isn't installed, so Proton Experimental isn't available. Proton-CachyOS and GE-Proton below work without Steam.").color(ERROR));
                     }
                 }
             });
 
-            // GE-Proton
-            section(ui, "GE-Proton", |ui| {
-                ui.label("A community Proton build with extra fixes for games outside Steam. Downloads straight from its GitHub releases.");
-                ui.add_space(4.0);
-                let installed_names: Vec<String> = self.protons.iter().map(|p| p.name.clone()).collect();
-                let mut install = None;
-                match &self.ge_latest {
-                    _ if self.ge_checking => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Checking for the latest release…");
-                        });
-                    }
-                    Some(Ok(rel)) => {
-                        let have = installed_names.contains(&rel.tag);
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Latest: {}", rel.tag));
-                            if have {
-                                ui.label(RichText::new("✔ installed").color(OK));
-                            }
-                        });
-                        if let Some((done, total)) = self.ge_progress {
-                            let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-                            ui.add(egui::ProgressBar::new(frac).text(format!(
-                                "Downloading {} / {} MB",
-                                done / 1_048_576,
-                                total / 1_048_576
-                            )));
-                        } else if !have {
-                            let label = format!("Download and install {} ({} MB)", rel.tag, rel.size / 1_048_576);
-                            if ui.button(label).clicked() {
-                                install = Some(rel.clone());
-                            }
-                        }
-                    }
-                    Some(Err(e)) => {
-                        ui.label(RichText::new(format!("Couldn't reach GitHub: {e}")).color(ERROR));
-                    }
-                    None => {}
-                }
-                if let Some(rel) = install {
-                    self.install_ge(rel);
-                }
-                if ui.add_enabled(!self.ge_checking && self.ge_progress.is_none(), egui::Button::new("⟳ Check again")).clicked() {
-                    self.check_ge();
-                }
-            });
+            for flavor in Flavor::ALL {
+                self.release_section(ui, flavor);
+            }
 
             // Everything installed
             section(ui, "Installed Proton versions", |ui| {
@@ -1087,27 +1307,108 @@ impl App {
         });
     }
 
-    fn check_ge(&mut self) {
-        self.ge_checking = true;
-        self.spawn(|| Msg::GeLatest(proton::fetch_latest_ge()));
+    /// One downloadable Proton in the Updates tab: latest release, install button, progress.
+    fn release_section(&mut self, ui: &mut egui::Ui, flavor: Flavor) {
+        let installed_names: Vec<String> = self.protons.iter().map(|p| p.name.clone()).collect();
+        let umu = self.env.umu.is_some();
+        let mut install = None;
+        let mut recheck = false;
+        let state = self.releases.entry(flavor).or_default();
+        section(ui, flavor.label(), |ui| {
+            ui.label(match flavor {
+                Flavor::CachyOs => "Valve's Proton Experimental, built by CachyOS with extra fixes and speedups. The default when Steam's own Proton Experimental isn't installed. Downloads straight from its GitHub releases.",
+                Flavor::Ge => "A community Proton build with extra fixes for games outside Steam. Downloads straight from its GitHub releases.",
+            });
+            if flavor == Flavor::CachyOs && !umu {
+                ui.label(RichText::new("Needs umu-launcher to run outside Steam (see System software below). Until then, GE-Proton is used by default.").color(ERROR));
+            }
+            ui.add_space(4.0);
+            match &state.latest {
+                _ if state.checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking for the latest release…");
+                    });
+                }
+                Some(Ok(rel)) => {
+                    let have = rel.is_installed(&installed_names);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Latest: {}", rel.tag));
+                        if have {
+                            ui.label(RichText::new("✔ installed").color(OK));
+                        }
+                    });
+                    if let Some((done, total)) = state.progress {
+                        let frac = if total > 0 {
+                            done as f32 / total as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(egui::ProgressBar::new(frac).text(format!(
+                            "Downloading {} / {} MB",
+                            done / 1_048_576,
+                            total / 1_048_576
+                        )));
+                    } else if !have {
+                        let label = format!(
+                            "Download and install {} ({} MB)",
+                            rel.tag,
+                            rel.size / 1_048_576
+                        );
+                        if ui.button(label).clicked() {
+                            install = Some(rel.clone());
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("Couldn't reach GitHub: {e}")).color(ERROR));
+                }
+                None => {}
+            }
+            if ui
+                .add_enabled(
+                    !state.checking && state.progress.is_none(),
+                    egui::Button::new("⟳ Check again"),
+                )
+                .clicked()
+            {
+                recheck = true;
+            }
+        });
+        if let Some(rel) = install {
+            self.install_release(rel);
+        }
+        if recheck {
+            self.check_release(flavor);
+        }
     }
 
-    fn install_ge(&mut self, rel: proton::GeRelease) {
-        self.ge_progress = Some((0, rel.size));
-        let dest = proton::ge_install_dir(&self.steam_roots, &self.paths.tools);
+    fn check_release(&mut self, flavor: Flavor) {
+        self.releases.entry(flavor).or_default().checking = true;
+        self.spawn(move || Msg::Latest(flavor, proton::fetch_latest(flavor)));
+    }
+
+    fn install_release(&mut self, rel: proton::Release) {
+        let flavor = rel.flavor;
+        let state = self.releases.entry(flavor).or_default();
+        if state.progress.is_some() {
+            return;
+        }
+        state.progress = Some((0, rel.size));
+        let dest = proton::install_dir(&self.steam_roots, &self.paths.tools);
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.spawn(move || {
             let last = Cell::new(u64::MAX);
-            let result = proton::install_ge(&rel, &dest, |done, total| {
+            let result = proton::install(&rel, &dest, |done, total| {
                 let pct = (done * 100).checked_div(total).unwrap_or(0);
                 if pct != last.get() {
                     last.set(pct);
-                    let _ = tx.send(Msg::GeProgress(done, total));
+                    let _ = tx.send(Msg::Progress(flavor, done, total));
                     ctx.request_repaint();
                 }
             });
-            Msg::GeInstalled(result)
+            Msg::Installed(flavor, result)
         });
     }
 
@@ -1163,7 +1464,7 @@ impl App {
                 ui.label("Default compatibility tool (each game can override this in Properties):");
                 let auto_label = format!(
                     "Automatic (now: {})",
-                    proton::resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, &self.protons, self.wine_available())
+                    proton::resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, &self.protons, self.wine_available(), self.env.umu.is_some())
                         .map(|r| r.label())
                         .unwrap_or_else(|| "nothing installed".into())
                 );
@@ -1253,6 +1554,8 @@ impl App {
             self.add_dialog(ctx);
         } else if self.props.is_some() {
             self.props_dialog(ctx);
+        } else if self.save_prompt.is_some() {
+            self.save_dialog(ctx);
         } else if !self.prompts.is_empty() && self.installing.is_empty() {
             // Wait until installers finish before asking about anything new.
             self.download_prompt(ctx);
@@ -1477,6 +1780,14 @@ impl App {
                 {
                     action = Some("winetricks");
                 }
+                if game.prefix().is_some()
+                    && ui
+                        .button("💾 Find saves")
+                        .on_hover_text("Look for this game's saves in your other Wine and Proton prefixes (Steam, ~/.wine, Bottles, Lutris) and copy them here")
+                        .clicked()
+                {
+                    action = Some("saves");
+                }
                 if ui.button("🖼 Choose art…").clicked() {
                     action = Some("art");
                 }
@@ -1532,6 +1843,14 @@ impl App {
             Some("folder") => self.card_action(CardAction::OpenFolder(id)),
             Some("log") => launch::open_path(&log),
             Some("art") => self.card_action(CardAction::ChooseArt(id)),
+            Some("saves") => match self.find_saves(&id, false) {
+                Ok(()) => self.props = None,
+                Err(e) => {
+                    if let Some(p) = &mut self.props {
+                        p.error = Some(e);
+                    }
+                }
+            },
             Some("refresh-art") => self.card_action(CardAction::RefreshArt(id)),
             Some("winetricks") => {
                 let runner = self
@@ -1845,6 +2164,30 @@ fn tile_color(name: &str) -> Color32 {
     egui::ecolor::Hsva::new(hue, 0.45, 0.32, 1.0).into()
 }
 
+fn fmt_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{} KB", b >> 10),
+        b => format!("{b} bytes"),
+    }
+}
+
+/// "2026-03-03" from Unix seconds (UTC; close enough for "last changed").
+fn fmt_date(secs: u64) -> String {
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year}-{month:02}-{day:02}")
+}
+
 fn fmt_duration(secs: u64) -> String {
     let m = secs / 60;
     match (m / 60, m % 60) {
@@ -1863,6 +2206,9 @@ mod tests {
     fn small_helpers() {
         assert_eq!(fmt_duration(30), "under a minute");
         assert_eq!(fmt_duration(3 * 3600 + 20 * 60), "3h 20m");
+        assert_eq!(fmt_date(0), "1970-01-01");
+        assert_eq!(fmt_date(1_772_496_000), "2026-03-03");
+        assert_eq!(fmt_size(3 * 1024 * 1024 + 1), "3.0 MB");
         assert_eq!(initials("Hollow Knight"), "HK");
         assert_eq!(initials("celeste"), "C");
         assert_eq!(

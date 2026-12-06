@@ -32,7 +32,8 @@ pub enum Source {
 #[serde(rename_all = "snake_case")]
 pub enum RunnerChoice {
     /// For a game: use the launcher-wide default.
-    /// As the default: Proton Experimental, else the newest GE-Proton, else any Proton, else Wine.
+    /// As the default: Proton Experimental, else the newest Proton-CachyOS (when umu-launcher
+    /// is installed), else the newest GE-Proton, else any Proton, else Wine.
     #[default]
     Auto,
     /// A Proton build, by folder name ("Proton - Experimental", "GE-Proton10-25", ...).
@@ -60,6 +61,10 @@ pub struct Game {
     pub last_played: Option<u64>,
     #[serde(default)]
     pub playtime_secs: u64,
+    /// True once we've looked for this game's saves in other Wine/Proton prefixes
+    /// (after its first run), so the search only happens by itself once.
+    #[serde(default)]
+    pub saves_checked: bool,
 }
 
 impl Game {
@@ -75,6 +80,7 @@ impl Game {
             art_checked: false,
             last_played: None,
             playtime_secs: 0,
+            saves_checked: false,
         }
     }
 
@@ -118,6 +124,8 @@ pub struct Settings {
     pub scan_on_start: bool,
     pub watch_downloads: bool,
     pub online_art: bool,
+    /// True once a Proton was downloaded for the user (on first start with none installed).
+    pub proton_setup_done: bool,
 }
 
 impl Default for Settings {
@@ -128,6 +136,7 @@ impl Default for Settings {
             scan_on_start: true,
             watch_downloads: true,
             online_art: true,
+            proton_setup_done: false,
         }
     }
 }

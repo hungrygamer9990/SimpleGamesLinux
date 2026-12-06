@@ -2,6 +2,7 @@
 # SimpleGamesLinux installer
 #   ./install.sh              build and install for your user
 #   ./install.sh --no-deps    skip system packages (Wine, winetricks, umu-launcher...)
+#   ./install.sh --no-proton  don't download Proton-CachyOS / GE-Proton
 #   To update: ./update.sh    To uninstall: ./uninstall.sh
 set -euo pipefail
 
@@ -19,12 +20,14 @@ warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 DEPS=1
+PROTON=1
 MODE=install
 for arg in "$@"; do
     case "$arg" in
         --no-deps) DEPS=0 ;;
+        --no-proton) PROTON=0 ;;
         --uninstall) MODE=uninstall ;;  # kept for older instructions; same as ./uninstall.sh
-        -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $arg (try --help)" ;;
     esac
 done
@@ -189,6 +192,124 @@ Keywords=games;launcher;wine;proton;steam;exe;
 StartupWMClass=$APP
 EOF
 refresh_menus
+
+# ---------------------------------------------------------------- Proton
+# Proton-CachyOS (Valve's Proton Experimental, built by CachyOS) when umu-launcher is
+# installed to run it outside Steam; otherwise GE-Proton, which runs without umu.
+# Updates come later from the launcher's Updates tab.
+
+# Same place the launcher puts them: Steam's compatibilitytools.d, so Steam can use
+# them too, or the launcher's own folder when Steam isn't installed.
+proton_dest() {
+    local c
+    for c in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root" \
+             "$HOME/.var/app/com.valvesoftware.Steam/data/Steam" \
+             "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+        if [ -d "$c/steamapps" ]; then
+            echo "$(realpath "$c")/compatibilitytools.d"
+            return
+        fi
+    done
+    echo "$DATA_HOME/$APP/compatibilitytools.d"
+}
+
+# Prints every installed Proton folder name, one per line.
+installed_protons() {
+    local d
+    for d in "$HOME"/.local/share/Steam/steamapps/common/*/ \
+             "$HOME"/.steam/steam/steamapps/common/*/ \
+             "$HOME"/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/common/*/ \
+             "$HOME"/.local/share/Steam/compatibilitytools.d/*/ \
+             "$HOME"/.steam/steam/compatibilitytools.d/*/ \
+             "$HOME"/.steam/root/compatibilitytools.d/*/ \
+             "$HOME"/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/*/ \
+             "$DATA_HOME/$APP"/compatibilitytools.d/*/ \
+             /usr/share/steam/compatibilitytools.d/*/; do
+        [ -f "${d}proton" ] && basename "$d"
+    done
+    return 0
+}
+
+# install_proton cachyos|ge: download the latest release, check it, unpack it.
+install_proton() {
+    local flavor="$1" api pattern label url name sum_url tmp expected actual inner dest
+    case "$flavor" in
+        cachyos)
+            label="Proton-CachyOS"
+            api="https://api.github.com/repos/CachyOS/proton-cachyos/releases/latest"
+            # The plain x86_64 build: x86_64_v3 needs a 2015-or-newer CPU.
+            pattern='-x86_64[.]tar[.]xz$' ;;
+        ge)
+            label="GE-Proton"
+            api="https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
+            pattern='/GE-Proton[0-9]+-[0-9]+[.]tar[.]gz$' ;;
+    esac
+    command -v curl >/dev/null 2>&1 || { warn "curl isn't installed, so $label can't be downloaded."; return 1; }
+    if [ "$flavor" = cachyos ] && ! command -v xz >/dev/null 2>&1; then
+        warn "xz isn't installed, so $label can't be unpacked."
+        return 1
+    fi
+
+    info "Finding the latest $label..."
+    url="$(curl -fsSL "$api" | grep -o '"browser_download_url": *"[^"]*"' \
+        | sed 's/.*"\(https[^"]*\)"$/\1/' | grep -E -- "$pattern" | head -n1)" || true
+    if [ -z "$url" ]; then
+        warn "Couldn't find a $label download on GitHub (no internet connection?)."
+        return 1
+    fi
+    name="$(basename "$url")"
+    sum_url="${url%.tar.*}.sha512sum"
+    dest="$(proton_dest)"
+    mkdir -p "$dest" || return 1
+    tmp="$(mktemp -d "$dest/.sgl-download-XXXXXX")" || return 1
+
+    info "Downloading $name..."
+    if ! curl -fL --progress-bar -o "$tmp/$name" "$url"; then
+        rm -rf "$tmp"; warn "The $label download failed."; return 1
+    fi
+    if curl -fsSL -o "$tmp/sum" "$sum_url" 2>/dev/null; then
+        expected="$(awk '{print $1; exit}' "$tmp/sum")"
+        actual="$(sha512sum "$tmp/$name" | awk '{print $1}')"
+        if [ "$expected" != "$actual" ]; then
+            rm -rf "$tmp"; warn "The $label download is corrupted (checksum mismatch)."; return 1
+        fi
+    fi
+
+    info "Unpacking $label..."
+    mkdir -p "$tmp/unpacked"
+    if ! tar -xf "$tmp/$name" -C "$tmp/unpacked"; then
+        rm -rf "$tmp"; warn "Couldn't unpack $label."; return 1
+    fi
+    inner=""
+    for d in "$tmp"/unpacked/*/; do
+        if [ -f "${d}proton" ]; then inner="${d%/}"; break; fi
+    done
+    if [ -z "$inner" ]; then
+        rm -rf "$tmp"; warn "The $label download doesn't contain a Proton build."; return 1
+    fi
+    rm -rf "${dest:?}/$(basename "$inner")"
+    mv "$inner" "$dest/" || { rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    info "Installed $(basename "$inner") into $dest"
+}
+
+if [ "$PROTON" = 1 ]; then
+    if [ "$(uname -m)" != x86_64 ]; then
+        warn "Proton is only downloaded automatically on 64-bit PCs (x86_64). Skipping."
+    elif command -v umu-run >/dev/null 2>&1; then
+        if installed_protons | grep -qi cachyos; then
+            info "Proton-CachyOS is already installed. Update it from the launcher's Updates tab."
+        else
+            install_proton cachyos || warn "Carrying on without it; the Updates tab can download it later."
+        fi
+    elif [ -n "$(installed_protons)" ]; then
+        info "Proton is already installed ($(installed_protons | head -n1)), so nothing to download."
+        echo "    Install umu-launcher to use Proton-CachyOS too (Updates tab)."
+    else
+        info "umu-launcher isn't available, which Proton-CachyOS needs outside Steam. Using GE-Proton instead."
+        install_proton ge || warn "Carrying on without it; the Updates tab can download it later."
+    fi
+fi
 
 echo
 info "Done! Open SimpleGamesLinux from your app menu."

@@ -1,4 +1,4 @@
-//! Finding Proton builds, choosing one, and installing GE-Proton updates.
+//! Finding Proton builds, choosing one, and installing Proton-CachyOS and GE-Proton.
 
 use crate::model::RunnerChoice;
 use crate::net;
@@ -8,12 +8,53 @@ use std::path::{Path, PathBuf};
 
 /// Steam's app id for Proton Experimental (installing it goes through Steam).
 pub const PROTON_EXPERIMENTAL_APPID: u32 = 1493710;
-const GE_RELEASES: &str =
-    "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest";
 
+/// The Proton builds SimpleGamesLinux can download from GitHub by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Flavor {
+    /// CachyOS's build of Valve's Proton Experimental. Made for the Steam runtime,
+    /// so outside Steam it runs through umu-launcher.
+    CachyOs,
+    Ge,
+}
+
+impl Flavor {
+    pub const ALL: [Flavor; 2] = [Flavor::CachyOs, Flavor::Ge];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Flavor::CachyOs => "Proton-CachyOS",
+            Flavor::Ge => "GE-Proton",
+        }
+    }
+
+    fn releases_url(self) -> &'static str {
+        match self {
+            Flavor::CachyOs => {
+                "https://api.github.com/repos/CachyOS/proton-cachyos/releases/latest"
+            }
+            Flavor::Ge => {
+                "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
+            }
+        }
+    }
+
+    /// What to download when nothing is installed: Proton-CachyOS if umu-launcher can
+    /// run it, otherwise GE-Proton, which runs without it.
+    pub fn preferred(umu_available: bool) -> Flavor {
+        if umu_available {
+            Flavor::CachyOs
+        } else {
+            Flavor::Ge
+        }
+    }
+}
+
+/// Best first: this order decides the default for Windows games.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProtonKind {
     Experimental,
+    CachyOs,
     Ge,
     Valve,
     Other,
@@ -45,8 +86,8 @@ impl ProtonInstall {
     }
 }
 
-/// Everything installed, best first: Proton Experimental, then GE-Proton newest first,
-/// then Valve's numbered releases newest first.
+/// Everything installed, best first: Proton Experimental, then Proton-CachyOS and
+/// GE-Proton newest first, then Valve's numbered releases newest first.
 pub fn detect(steam_roots: &[PathBuf], own_tools: &Path) -> Vec<ProtonInstall> {
     let mut found: Vec<ProtonInstall> = Vec::new();
     let mut add = |dir: PathBuf, removable: bool| {
@@ -60,7 +101,11 @@ pub fn detect(steam_roots: &[PathBuf], own_tools: &Path) -> Vec<ProtonInstall> {
             return;
         }
         let lower = name.to_lowercase();
-        let kind = if lower.contains("experimental") {
+        // Checked before "experimental": CachyOS builds are based on Experimental and
+        // could say so in their name.
+        let kind = if lower.contains("cachyos") {
+            ProtonKind::CachyOs
+        } else if lower.contains("experimental") {
             ProtonKind::Experimental
         } else if lower.contains("ge-proton")
             || lower.contains("proton-ge")
@@ -134,11 +179,14 @@ impl Resolved {
 }
 
 /// Picks the tool for a game: its own choice, else the default, else the best available.
+/// Proton-CachyOS is only picked automatically when umu-launcher can run it, since it's
+/// built for the Steam runtime; anything picked by hand is used as asked.
 pub fn resolve(
     game_choice: &RunnerChoice,
     default: &RunnerChoice,
     installs: &[ProtonInstall],
     wine_available: bool,
+    umu_available: bool,
 ) -> Option<Resolved> {
     let pick = |choice: &RunnerChoice| -> Option<Resolved> {
         match choice {
@@ -151,15 +199,17 @@ pub fn resolve(
                 .map(Resolved::Proton),
         }
     };
+    let usable = |p: &&ProtonInstall| umu_available || p.kind != ProtonKind::CachyOs;
     pick(game_choice)
         .or_else(|| pick(default))
-        .or_else(|| installs.first().cloned().map(Resolved::Proton))
+        .or_else(|| installs.iter().find(usable).cloned().map(Resolved::Proton))
         .or_else(|| wine_available.then_some(Resolved::Wine))
+        .or_else(|| installs.first().cloned().map(Resolved::Proton))
 }
 
-/// Where new GE-Proton builds go: Steam's compatibilitytools.d (so Steam can use them too),
-/// or our own folder if Steam isn't installed.
-pub fn ge_install_dir(steam_roots: &[PathBuf], own_tools: &Path) -> PathBuf {
+/// Where downloaded Proton builds go: Steam's compatibilitytools.d (so Steam can use them
+/// too), or our own folder if Steam isn't installed. install.sh uses the same rule.
+pub fn install_dir(steam_roots: &[PathBuf], own_tools: &Path) -> PathBuf {
     steam_roots
         .first()
         .map(|r| r.join("compatibilitytools.d"))
@@ -167,11 +217,24 @@ pub fn ge_install_dir(steam_roots: &[PathBuf], own_tools: &Path) -> PathBuf {
 }
 
 #[derive(Clone, Debug)]
-pub struct GeRelease {
+pub struct Release {
+    pub flavor: Flavor,
     pub tag: String,
     pub tarball_url: String,
     pub size: u64,
     pub checksum_url: Option<String>,
+}
+
+impl Release {
+    /// Whether one of the installed Proton folders is this release.
+    /// GE-Proton's folder is named after the tag ("GE-Proton10-25"); Proton-CachyOS's
+    /// contains the version from the tag ("cachyos-11.0-20261015-slr").
+    pub fn is_installed(&self, installed_names: &[String]) -> bool {
+        let version = self.tag.strip_prefix("cachyos-").unwrap_or(&self.tag);
+        installed_names
+            .iter()
+            .any(|n| n == &self.tag || n.contains(version))
+    }
 }
 
 #[derive(Deserialize)]
@@ -187,20 +250,29 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-pub fn fetch_latest_ge() -> Result<GeRelease, String> {
-    let rel: GhRelease = net::get_json(GE_RELEASES)?;
-    pick_ge_assets(rel, std::env::consts::ARCH)
+pub fn fetch_latest(flavor: Flavor) -> Result<Release, String> {
+    let rel: GhRelease = net::get_json(flavor.releases_url())?;
+    pick_assets(flavor, rel, std::env::consts::ARCH)
 }
 
-fn pick_ge_assets(rel: GhRelease, arch: &str) -> Result<GeRelease, String> {
+fn pick_assets(flavor: Flavor, rel: GhRelease, arch: &str) -> Result<Release, String> {
     let wants_arm = arch == "aarch64";
     let tarball = rel
         .assets
         .iter()
-        .find(|a| a.name.ends_with(".tar.gz") && a.name.contains("aarch64") == wants_arm)
+        .find(|a| match flavor {
+            Flavor::Ge => a.name.ends_with(".tar.gz") && a.name.contains("aarch64") == wants_arm,
+            // The plain x86_64 build, not x86_64_v3 (that one needs a 2015-or-newer CPU).
+            Flavor::CachyOs if wants_arm => a.name.ends_with("-arm64.tar.xz"),
+            Flavor::CachyOs => a.name.ends_with("-x86_64.tar.xz"),
+        })
         .ok_or_else(|| format!("{} has no download for {arch}", rel.tag_name))?;
-    let checksum_name = tarball.name.replace(".tar.gz", ".sha512sum");
-    Ok(GeRelease {
+    let checksum_name = tarball
+        .name
+        .replace(".tar.gz", ".sha512sum")
+        .replace(".tar.xz", ".sha512sum");
+    Ok(Release {
+        flavor,
         tag: rel.tag_name.clone(),
         tarball_url: tarball.browser_download_url.clone(),
         size: tarball.size,
@@ -212,20 +284,21 @@ fn pick_ge_assets(rel: GhRelease, arch: &str) -> Result<GeRelease, String> {
     })
 }
 
-/// Downloads, checks and unpacks a GE-Proton release into `dest`.
+/// Downloads, checks and unpacks a Proton release into `dest`.
 /// `progress(done, total)` is called as bytes arrive.
-pub fn install_ge(
-    rel: &GeRelease,
-    dest: &Path,
-    progress: impl Fn(u64, u64),
-) -> Result<PathBuf, String> {
+pub fn install(rel: &Release, dest: &Path, progress: impl Fn(u64, u64)) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha512};
     std::fs::create_dir_all(dest).map_err(|e| format!("can't create {}: {e}", dest.display()))?;
     let work = dest.join(format!(".sgl-download-{}", rel.tag));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let result = (|| {
-        let tarball = work.join("proton.tar.gz");
+        let ext = if rel.tarball_url.ends_with(".tar.xz") {
+            "tar.xz"
+        } else {
+            "tar.gz"
+        };
+        let tarball = work.join(format!("proton.{ext}"));
         let resp = net::download_agent()
             .get(&rel.tarball_url)
             .call()
@@ -274,13 +347,17 @@ pub fn install_ge(
     result
 }
 
-/// Unpacks a Proton .tar.gz into `scratch`, then moves the build folder into `dest`
-/// in one step, so a failed unpack never leaves a half-installed Proton behind.
+/// Unpacks a Proton .tar.gz or .tar.xz into `scratch`, then moves the build folder into
+/// `dest` in one step, so a failed unpack never leaves a half-installed Proton behind.
 fn unpack_proton(tarball: &Path, scratch: &Path, dest: &Path) -> Result<PathBuf, String> {
-    let gz = flate2::read::GzDecoder::new(std::fs::File::open(tarball).map_err(|e| e.to_string())?);
-    tar::Archive::new(gz)
-        .unpack(scratch)
-        .map_err(|e| format!("couldn't unpack: {e}"))?;
+    let file = std::fs::File::open(tarball).map_err(|e| e.to_string())?;
+    if tarball.to_string_lossy().ends_with(".xz") {
+        unpack_xz(file, scratch)?;
+    } else {
+        tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .unpack(scratch)
+            .map_err(|e| format!("couldn't unpack: {e}"))?;
+    }
     let inner = subdirs(scratch)
         .into_iter()
         .find(|d| d.join("proton").is_file())
@@ -291,6 +368,29 @@ fn unpack_proton(tarball: &Path, scratch: &Path, dest: &Path) -> Result<PathBuf,
     }
     std::fs::rename(&inner, &final_dir).map_err(|e| e.to_string())?;
     Ok(final_dir)
+}
+
+/// Unpacks a .tar.xz without a temporary .tar: one thread decompresses into a pipe
+/// while tar reads the other end.
+fn unpack_xz(file: std::fs::File, scratch: &Path) -> Result<(), String> {
+    let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    let decoder = std::thread::spawn(move || {
+        let mut input = std::io::BufReader::new(file);
+        let mut output = writer;
+        lzma_rs::xz_decompress(&mut input, &mut output).map_err(|e| format!("{e:?}"))
+        // `output` drops here, which ends the stream for tar.
+    });
+    let mut archive = tar::Archive::new(reader);
+    let unpacked = archive.unpack(scratch);
+    // tar can stop before the last padding bytes; read them so the decoder finishes.
+    let mut rest = archive.into_inner();
+    let _ = std::io::copy(&mut rest, &mut std::io::sink());
+    drop(rest);
+    let decoded = decoder
+        .join()
+        .unwrap_or_else(|_| Err("the decompressor crashed".into()));
+    unpacked.map_err(|e| format!("couldn't unpack: {e}"))?;
+    decoded.map_err(|e| format!("couldn't decompress: {e}"))
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -348,12 +448,13 @@ mod tests {
         assert!(found[1].removable && !found[0].removable);
 
         // Auto picks Experimental; a game's own choice wins; missing choices fall back.
-        let r = resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, &found, true).unwrap();
+        let r = resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, &found, true, true).unwrap();
         assert_eq!(r.label(), "Proton - Experimental");
         let r = resolve(
             &RunnerChoice::Proton("GE-Proton9-27".into()),
             &RunnerChoice::Auto,
             &found,
+            true,
             true,
         )
         .unwrap();
@@ -363,10 +464,11 @@ mod tests {
             &RunnerChoice::Wine,
             &found,
             true,
+            true,
         )
         .unwrap();
         assert_eq!(r.label(), "System Wine");
-        assert!(resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, &[], false).is_none());
+        assert!(resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, &[], false, true).is_none());
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -416,13 +518,123 @@ mod tests {
             {"name":"GE-Proton10-25.sha512sum","size":1,"browser_download_url":"https://x/sum"},
             {"name":"GE-Proton10-25.tar.gz","size":2,"browser_download_url":"https://x/amd.tar.gz"}]}"#;
         let rel: GhRelease = serde_json::from_str(json).unwrap();
-        let r = pick_ge_assets(rel, "x86_64").unwrap();
+        let r = pick_assets(Flavor::Ge, rel, "x86_64").unwrap();
         assert_eq!(r.tarball_url, "https://x/amd.tar.gz");
         assert_eq!(r.checksum_url.as_deref(), Some("https://x/sum"));
         let rel: GhRelease = serde_json::from_str(json).unwrap();
         assert_eq!(
-            pick_ge_assets(rel, "aarch64").unwrap().tarball_url,
+            pick_assets(Flavor::Ge, rel, "aarch64").unwrap().tarball_url,
             "https://x/arm.tar.gz"
         );
+    }
+
+    #[test]
+    fn cachyos_ranks_after_experimental_and_needs_umu() {
+        let home = std::env::temp_dir().join(format!("sgl-cachy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let tools = home.join("compatibilitytools.d");
+        fake(&tools, "GE-Proton10-25");
+        fake(&tools, "proton-cachyos-11.0-20261015-slr-x86_64");
+        let found = detect(&[], &tools);
+        assert_eq!(found[0].kind, ProtonKind::CachyOs);
+        assert_eq!(found[1].kind, ProtonKind::Ge);
+
+        // With umu, CachyOS is the default; without it, GE-Proton is.
+        let r = resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, &found, true, true).unwrap();
+        assert_eq!(r.label(), "proton-cachyos-11.0-20261015-slr-x86_64");
+        let r = resolve(
+            &RunnerChoice::Auto,
+            &RunnerChoice::Auto,
+            &found,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.label(), "GE-Proton10-25");
+        // Chosen by hand, it's used anyway.
+        let r = resolve(
+            &RunnerChoice::Proton("proton-cachyos-11.0-20261015-slr-x86_64".into()),
+            &RunnerChoice::Auto,
+            &found,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.label(), "proton-cachyos-11.0-20261015-slr-x86_64");
+        // If CachyOS is all there is and there's no Wine, still use it rather than nothing.
+        let only = &found[..1];
+        assert!(resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, only, false, false).is_some());
+        let r = resolve(&RunnerChoice::Auto, &RunnerChoice::Auto, only, true, false).unwrap();
+        assert_eq!(r.label(), "System Wine");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn picks_cachyos_assets_and_knows_whats_installed() {
+        let json = r#"{"tag_name":"cachyos-11.0-20261015-slr","assets":[
+            {"name":"proton-cachyos-11.0-20261015-slr-arm64.tar.xz","size":1,"browser_download_url":"https://x/arm"},
+            {"name":"proton-cachyos-11.0-20261015-slr-x86_64.sha512sum","size":1,"browser_download_url":"https://x/sum"},
+            {"name":"proton-cachyos-11.0-20261015-slr-x86_64_v3.tar.xz","size":3,"browser_download_url":"https://x/v3"},
+            {"name":"proton-cachyos-11.0-20261015-slr-x86_64.tar.xz","size":2,"browser_download_url":"https://x/amd"}]}"#;
+        let rel: GhRelease = serde_json::from_str(json).unwrap();
+        let r = pick_assets(Flavor::CachyOs, rel, "x86_64").unwrap();
+        assert_eq!(r.tarball_url, "https://x/amd");
+        assert_eq!(r.checksum_url.as_deref(), Some("https://x/sum"));
+        assert!(r.is_installed(&["proton-cachyos-11.0-20261015-slr-x86_64".into()]));
+        assert!(!r.is_installed(&["proton-cachyos-10.0-20260930-slr-x86_64".into()]));
+        let rel: GhRelease = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            pick_assets(Flavor::CachyOs, rel, "aarch64")
+                .unwrap()
+                .tarball_url,
+            "https://x/arm"
+        );
+    }
+
+    #[test]
+    fn unpacks_a_tar_xz() {
+        let root = std::env::temp_dir().join(format!("sgl-xz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            // Big enough to cross the pipe buffer several times.
+            let big = vec![7u8; 3 * 1024 * 1024];
+            for (name, body) in [
+                (
+                    "proton-cachyos-x/proton",
+                    b"#!/usr/bin/env python3\n".to_vec(),
+                ),
+                ("proton-cachyos-x/files/lib/big.so", big),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, name, body.as_slice())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let tarball = root.join("proton.tar.xz");
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut tar_bytes.as_slice(), &mut xz).unwrap();
+        std::fs::write(&tarball, xz).unwrap();
+        let dest = root.join("tools");
+        std::fs::create_dir_all(&dest).unwrap();
+        let installed = unpack_proton(&tarball, &root.join("scratch"), &dest).unwrap();
+        assert_eq!(installed, dest.join("proton-cachyos-x"));
+        assert_eq!(
+            std::fs::metadata(installed.join("files/lib/big.so"))
+                .unwrap()
+                .len(),
+            3 * 1024 * 1024
+        );
+        // A corrupt download fails cleanly instead of hanging.
+        std::fs::write(&tarball, b"not xz at all").unwrap();
+        assert!(unpack_proton(&tarball, &root.join("scratch3"), &dest).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

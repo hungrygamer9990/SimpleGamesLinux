@@ -8,6 +8,7 @@ mod model;
 mod net;
 mod paths;
 mod proton;
+mod saves;
 mod scan;
 mod steam;
 

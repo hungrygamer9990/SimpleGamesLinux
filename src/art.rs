@@ -326,6 +326,32 @@ pub fn exe_icon(exe: &Path, base: &Path) -> Option<PathBuf> {
 
 /// "ProductName" from the .exe's version info, e.g. "Hollow Knight". Used for naming.
 pub fn exe_product_name(exe: &Path) -> Option<String> {
+    let name = exe_version_value(exe, "ProductName")?;
+    let generic = ["", "unity player", "unreal engine", "game", "launcher"];
+    (!generic.contains(&name.to_lowercase().as_str()) && name.len() < 80).then_some(name)
+}
+
+/// "CompanyName" from the .exe's version info, e.g. "Team Cherry": the developer, whose
+/// name games often use as a folder for their saves. Engine makers are left out.
+pub fn exe_company_name(exe: &Path) -> Option<String> {
+    let name = exe_version_value(exe, "CompanyName")?;
+    let lower = name.to_lowercase();
+    let generic = [
+        "",
+        "unity technologies",
+        "unity technologies aps",
+        "epic games, inc.",
+        "epic games",
+        "microsoft corporation",
+        "valve",
+        "valve corporation",
+        "defaultcompany",
+        "company",
+    ];
+    (!generic.contains(&lower.as_str()) && name.len() < 80).then_some(name)
+}
+
+fn exe_version_value(exe: &Path, key: &str) -> Option<String> {
     use pelite::PeFile;
     if std::fs::metadata(exe).ok()?.len() > 512 * 1024 * 1024 {
         return None;
@@ -334,9 +360,7 @@ pub fn exe_product_name(exe: &Path) -> Option<String> {
     let pe = PeFile::from_bytes(&bytes).ok()?;
     let info = pe.resources().ok()?.version_info().ok()?;
     let lang = *info.translation().first()?;
-    let name = info.value(lang, "ProductName")?.trim().to_string();
-    let generic = ["", "unity player", "unreal engine", "game", "launcher"];
-    (!generic.contains(&name.to_lowercase().as_str()) && name.len() < 80).then_some(name)
+    Some(info.value(lang, key)?.trim().to_string())
 }
 
 #[cfg(test)]
