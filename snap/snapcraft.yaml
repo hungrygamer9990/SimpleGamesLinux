@@ -1,0 +1,43 @@
+name: simplegameslinux
+base: core24
+adopt-info: simplegameslinux     # version comes from Cargo.toml
+summary: Simple launcher for Windows (.exe) and native Linux games
+description: |
+  SimpleGamesLinux is a Steam-like game launcher for Linux. Add any Windows
+  .exe game (run through Proton, umu-launcher or Wine) or any native Linux
+  game, and launch everything from one library. It finds games you already
+  have in Steam, Wine, Bottles and Lutris, keeps one prefix per game, and
+  has an Updates tab for Proton and the tools it needs.
+
+grade: stable
+# Classic: the launcher runs the Wine, Proton, umu-run, winetricks and Steam
+# already installed on the computer, and installs missing ones with the
+# system package manager. That can't work inside the strict sandbox.
+confinement: classic
+
+platforms:
+  amd64:
+
+apps:
+  simplegameslinux:
+    command: bin/simplegameslinux
+    desktop: meta/gui/simplegameslinux.desktop
+
+parts:
+  simplegameslinux:
+    plugin: rust
+    source: .
+    rust-channel: stable          # Cargo.toml needs Rust 1.95+
+    build-packages:
+      - pkg-config
+    override-build: |
+      craftctl default
+      craftctl set version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+
+# The binary uses the computer's own system libraries (glibc, OpenGL/Vulkan,
+# Wayland/X11) on purpose, so GPU drivers and the games it launches see
+# the same libraries they would without the snap.
+lint:
+  ignore:
+    - classic
+    - library

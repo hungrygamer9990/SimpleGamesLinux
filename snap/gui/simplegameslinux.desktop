@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=SimpleGamesLinux
+Comment=Launch Windows and Linux games from one library
+Exec=simplegameslinux
+Icon=${SNAP}/meta/gui/simplegameslinux.png
+Terminal=false
+Type=Application
+Categories=Game;
+Keywords=games;launcher;proton;wine;steam;
