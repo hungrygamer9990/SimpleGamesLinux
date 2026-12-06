@@ -26,7 +26,7 @@ Found automatically, with cover art, launched with one click.
 
 ## Install
 
-### Option 1: download it ready to run (fastest)
+### Option 1: download it ready to run (fastest) *Possibly less up to date 
 
 Grab **`SimpleGamesLinux-v1.0-x86_64-linux.tar.gz`** from the [latest release](https://github.com/hungrygamer9990/SimpleGamesLinux/releases/latest), then:
 
