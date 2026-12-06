@@ -10,6 +10,7 @@ mod paths;
 mod proton;
 mod saves;
 mod scan;
+mod selfupdate;
 mod steam;
 
 use eframe::egui;

@@ -126,6 +126,10 @@ pub struct Settings {
     pub online_art: bool,
     /// True once a Proton was downloaded for the user (on first start with none installed).
     pub proton_setup_done: bool,
+    /// Install new versions of the launcher by itself when it starts.
+    pub auto_update: bool,
+    /// When we last looked for a new launcher version (Unix seconds).
+    pub last_update_check: u64,
 }
 
 impl Default for Settings {
@@ -137,6 +141,8 @@ impl Default for Settings {
             watch_downloads: true,
             online_art: true,
             proton_setup_done: false,
+            auto_update: true,
+            last_update_check: 0,
         }
     }
 }

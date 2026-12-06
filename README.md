@@ -59,7 +59,11 @@ Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Po
 
 ## Update
 
-If you installed from source:
+**It updates itself.** When the launcher starts, it checks GitHub for a new release (at most every 6 hours), downloads it, checks its checksum and swaps it in. A **⟳ Restart** button in the status bar starts the new version. You can also check by hand, or turn automatic updates off, under **Updates → SimpleGamesLinux**. Your library and settings carry over.
+
+Updating from v1.0, which didn't have this yet: get v1.1 one of the ways below once, and it updates itself from then on.
+
+If you installed from source, you can still update from the terminal:
 
 ```bash
 cd SimpleGamesLinux
@@ -68,14 +72,14 @@ cd SimpleGamesLinux
 
 `update.sh` pulls the latest version from GitHub, shows what changed and rebuilds. If you already have the latest version, it says so and does nothing.
 
-If you installed a release download, get the newest one from [Releases](https://github.com/hungrygamer9990/SimpleGamesLinux/releases) and run its `./install.sh`. Your library and settings carry over.
+If you installed a release download, you can also get the newest one from [Releases](https://github.com/hungrygamer9990/SimpleGamesLinux/releases) and run its `./install.sh`.
 
 | Option | What it does |
 | --- | --- |
 | `./update.sh --deps` | Also re-checks system packages (Wine, winetricks, umu-launcher) |
 | `./update.sh --force` | Rebuilds and reinstalls even when nothing changed |
 
-If SimpleGamesLinux is open while it updates, restart it to use the new version.
+If SimpleGamesLinux is open while it updates, restart it to use the new version. Snap installs are updated by the Snap Store instead.
 
 ## Uninstall
 

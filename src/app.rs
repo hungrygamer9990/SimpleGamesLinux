@@ -8,6 +8,7 @@ use crate::paths::Paths;
 use crate::proton::{self, Flavor, ProtonInstall, ProtonKind, Resolved};
 use crate::saves::{self, SaveCandidate};
 use crate::scan::{self, DownloadFind, ExeType};
+use crate::selfupdate::{self, AppRelease, InstallKind};
 use crate::steam;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Vec2};
 use std::cell::Cell;
@@ -52,6 +53,10 @@ enum Msg {
         id: String,
         result: Result<u64, String>,
     },
+    /// The launcher's own newest release; `auto` when checked by itself at startup.
+    AppLatest(Result<AppRelease, String>, bool),
+    AppProgress(u64, u64),
+    AppUpdated(Result<String, String>),
 }
 
 #[derive(Clone)]
@@ -74,6 +79,19 @@ struct ReleaseState {
     latest: Option<Result<proton::Release, String>>,
     checking: bool,
     progress: Option<(u64, u64)>,
+}
+
+/// The launcher's own updates.
+struct SelfUpdate {
+    /// This program's path, read at startup (after an update, Linux reports the old,
+    /// replaced file as "(deleted)").
+    exe: Option<PathBuf>,
+    kind: InstallKind,
+    latest: Option<Result<AppRelease, String>>,
+    checking: bool,
+    progress: Option<(u64, u64)>,
+    /// Set once a new version is in place: restarting the launcher starts it.
+    installed: Option<String>,
 }
 
 /// Saves found for a game in other prefixes, waiting for the user to pick.
@@ -153,6 +171,7 @@ pub struct App {
     /// Set on first start with no Proton at all: install this one once its release is known.
     auto_install: Option<Flavor>,
     save_prompt: Option<SavePrompt>,
+    update: SelfUpdate,
     /// Games whose saves are being searched for or copied right now.
     saves_busy: HashSet<String>,
     deps_busy: bool,
@@ -215,6 +234,20 @@ impl App {
             releases: HashMap::new(),
             auto_install: None,
             save_prompt: None,
+            update: {
+                let exe = std::env::current_exe().ok();
+                SelfUpdate {
+                    kind: exe
+                        .as_deref()
+                        .map(|e| InstallKind::detect(e, &dirs::home_dir().unwrap_or_default()))
+                        .unwrap_or(InstallKind::Dev),
+                    exe,
+                    latest: None,
+                    checking: false,
+                    progress: None,
+                    installed: None,
+                }
+            },
             saves_busy: HashSet::new(),
             deps_busy: false,
             confirm_remove_proton: None,
@@ -234,6 +267,15 @@ impl App {
         }
         if app.lib.settings.scan_on_start || app.lib.games.is_empty() {
             app.start_scan();
+        }
+        // Look for a new version of the launcher at most every 6 hours (the Snap Store
+        // updates snaps itself).
+        let s = &app.lib.settings;
+        if s.auto_update
+            && app.update.kind != InstallKind::Snap
+            && now_secs().saturating_sub(s.last_update_check) >= 6 * 3600
+        {
+            app.check_app_update(true);
         }
         // First start with no Proton anywhere (snap installs never run install.sh):
         // download one so Windows games work out of the box.
@@ -899,6 +941,51 @@ impl App {
                 }
                 Msg::Picked(pick, path) => self.on_picked(pick, path),
                 Msg::SavesFound { id, auto, found } => self.on_saves_found(id, auto, found),
+                Msg::AppLatest(r, auto) => {
+                    self.update.checking = false;
+                    self.lib.settings.last_update_check = now_secs();
+                    self.dirty = true;
+                    match &r {
+                        Ok(rel) if rel.is_newer() => {
+                            if auto && self.update.kind.why_not().is_none() {
+                                self.set_status(
+                                    format!("Updating SimpleGamesLinux to {}…", rel.tag),
+                                    false,
+                                );
+                                self.install_app_update(rel.clone());
+                            } else if auto {
+                                self.set_status(
+                                    format!(
+                                        "SimpleGamesLinux {} is out. {}",
+                                        rel.tag,
+                                        self.update.kind.why_not().unwrap_or_default()
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        // A failed check by itself stays quiet; the Updates tab shows it.
+                        Err(e) if !auto => self
+                            .set_status(format!("Couldn't check for launcher updates: {e}"), true),
+                        Err(_) => {}
+                    }
+                    self.update.latest = Some(r);
+                }
+                Msg::AppProgress(done, total) => self.update.progress = Some((done, total)),
+                Msg::AppUpdated(r) => {
+                    self.update.progress = None;
+                    match r {
+                        Ok(tag) => {
+                            self.set_status(
+                                format!("SimpleGamesLinux {tag} is installed. Restart the launcher to use it."),
+                                false,
+                            );
+                            self.update.installed = Some(tag);
+                        }
+                        Err(e) => self.set_status(format!("Launcher update failed: {e}"), true),
+                    }
+                }
                 Msg::SavesImported { id, result } => {
                     self.saves_busy.remove(&id);
                     let name = self
@@ -1024,6 +1111,19 @@ impl App {
                     .collect();
                 ui.label(RichText::new(format!("▶ Running: {}", names.join(", "))).color(OK));
                 ui.separator();
+            }
+            if let Some(tag) = self.update.installed.clone()
+                && ui
+                    .add_enabled(
+                        self.running.is_empty(),
+                        egui::Button::new(
+                            RichText::new(format!("⟳ Restart for {tag}")).color(ACCENT),
+                        ),
+                    )
+                    .on_disabled_hover_text("Close your running games first")
+                    .clicked()
+            {
+                self.restart();
             }
             if let Some((text, error, at)) = &self.status {
                 let faded = at.elapsed() > Duration::from_secs(20);
@@ -1191,6 +1291,8 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(760.0);
             ui.add_space(8.0);
+
+            self.app_update_section(ui);
 
             // Proton Experimental
             section(ui, "Proton Experimental", |ui| {
@@ -1380,6 +1482,163 @@ impl App {
         }
         if recheck {
             self.check_release(flavor);
+        }
+    }
+
+    /// The launcher's own version and updates, at the top of the Updates tab.
+    fn app_update_section(&mut self, ui: &mut egui::Ui) {
+        let mut check = false;
+        let mut install = None;
+        let mut restart = false;
+        let can_restart = self.running.is_empty();
+        let mut auto = self.lib.settings.auto_update;
+        let u = &self.update;
+        section(ui, "SimpleGamesLinux", |ui| {
+            ui.label(format!("This is version {}.", env!("CARGO_PKG_VERSION")));
+            ui.add_space(4.0);
+            if let Some(tag) = &u.installed {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("✔ {tag} is installed.")).color(OK));
+                    if ui
+                        .add_enabled(
+                            can_restart,
+                            egui::Button::new(RichText::new("⟳ Restart now").strong()),
+                        )
+                        .on_disabled_hover_text("Close your running games first")
+                        .clicked()
+                    {
+                        restart = true;
+                    }
+                });
+            } else if u.checking {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking for a new version…");
+                });
+            } else if let Some((done, total)) = u.progress {
+                let frac = if total > 0 {
+                    done as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(frac).text(format!(
+                    "Downloading the update: {:.1} / {:.1} MB",
+                    done as f64 / 1_048_576.0,
+                    total as f64 / 1_048_576.0
+                )));
+            } else {
+                match &u.latest {
+                    Some(Ok(rel)) if rel.is_newer() => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{} is available.", rel.tag)).strong());
+                            ui.hyperlink_to("What's new", &rel.page);
+                        });
+                        match u.kind.why_not() {
+                            None => {
+                                if ui
+                                    .button(
+                                        RichText::new(format!("Update to {}", rel.tag)).strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    install = Some(rel.clone());
+                                }
+                            }
+                            Some(why) => {
+                                ui.label(RichText::new(why).weak());
+                            }
+                        }
+                    }
+                    Some(Ok(_)) => {
+                        ui.label(RichText::new("✔ You have the newest version.").color(OK));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("Couldn't reach GitHub: {e}")).color(ERROR));
+                    }
+                    None => {}
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !u.checking && u.progress.is_none(),
+                        egui::Button::new("⟳ Check for updates"),
+                    )
+                    .clicked()
+                {
+                    check = true;
+                }
+                if u.kind.why_not().is_none() {
+                    ui.checkbox(&mut auto, "Update automatically when the launcher starts");
+                }
+            });
+        });
+        if auto != self.lib.settings.auto_update {
+            self.lib.settings.auto_update = auto;
+            self.dirty = true;
+        }
+        if check {
+            self.check_app_update(false);
+        }
+        if let Some(rel) = install {
+            self.install_app_update(rel);
+        }
+        if restart {
+            self.restart();
+        }
+    }
+
+    fn check_app_update(&mut self, auto: bool) {
+        if self.update.checking || self.update.progress.is_some() {
+            return;
+        }
+        self.update.checking = true;
+        self.spawn(move || Msg::AppLatest(selfupdate::fetch_latest(), auto));
+    }
+
+    fn install_app_update(&mut self, rel: AppRelease) {
+        let (InstallKind::Home(exe), None) = (&self.update.kind, &self.update.progress) else {
+            return;
+        };
+        let exe = exe.clone();
+        self.update.progress = Some((0, rel.size));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.spawn(move || {
+            let last = Cell::new(u64::MAX);
+            let result = selfupdate::install(&rel, &exe, |done, total| {
+                let pct = (done * 100).checked_div(total).unwrap_or(0);
+                if pct != last.get() {
+                    last.set(pct);
+                    let _ = tx.send(Msg::AppProgress(done, total));
+                    ctx.request_repaint();
+                }
+            });
+            Msg::AppUpdated(result.map(|()| rel.tag.clone()))
+        });
+    }
+
+    /// Starts the (updated) launcher again and closes this one. Games started from here
+    /// keep running either way.
+    fn restart(&mut self) {
+        if self.dirty {
+            self.save();
+        }
+        let Some(exe) = self.update.exe.clone() else {
+            return;
+        };
+        match std::process::Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.set_status(
+                format!("Couldn't restart: {e}. Close and reopen the launcher."),
+                true,
+            ),
         }
     }
 
