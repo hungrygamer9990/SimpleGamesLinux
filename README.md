@@ -292,3 +292,5 @@ cargo test
 ```
 
 Written in Rust with [egui](https://github.com/emilk/egui).
+### Trademarks
+Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries. SimpleGamesLinux is an independent hobby project and is not affiliated with, endorsed by, or sponsored by Linus Torvalds, the Linux Foundation, Valve Corporation, or Epic Games.
