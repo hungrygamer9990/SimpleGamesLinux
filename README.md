@@ -9,6 +9,8 @@
 Windows `.exe` games through Proton, native Linux games and your Steam library.<br>
 Found automatically, with cover art, launched with one click.
 
+**New in v1.2:** [Stardew Valley mods](#-mods-for-stardew-valley) with one-click SMAPI, a [Stop button](#%EF%B8%8F-stop-a-game) for stuck games, and setups you start yourself no longer get interrupted.
+
 [![Release](https://img.shields.io/github/v/release/hungrygamer9990/SimpleGamesLinux?label=release&color=66c0f4)](https://github.com/hungrygamer9990/SimpleGamesLinux/releases/latest)
 [![Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](#install)
 [![Proton](https://img.shields.io/badge/Proton-Experimental%20%C2%B7%20GE-1b2838?logo=steam&logoColor=white)](#how-it-runs-games)
@@ -59,9 +61,9 @@ Works on **Arch** (Manjaro, EndeavourOS, CachyOS), **Debian / Ubuntu** (Mint, Po
 
 ## Update
 
-**It updates itself.** When the launcher starts, it checks GitHub for a new release (at most every 6 hours), downloads it, checks its checksum and swaps it in. A **⟳ Restart** button in the status bar starts the new version. You can also check by hand, or turn automatic updates off, under **Updates → SimpleGamesLinux**. Your library and settings carry over.
+**Self-updating since v1.1.** When the launcher starts, it checks GitHub for a new release (at most every 6 hours), downloads it, checks its checksum and swaps it in. A **⟳ Restart** button in the status bar starts the new version. You can also check by hand, or turn automatic updates off, under **Updates → SimpleGamesLinux**. Your library and settings carry over.
 
-Updating from v1.0, which didn't have this yet: get v1.1 one of the ways below once, and it updates itself from then on.
+Still on v1.0 (or older)? Those versions can't update themselves yet. Get v1.1 once, from [Releases](https://github.com/hungrygamer9990/SimpleGamesLinux/releases/latest) or with `./update.sh` below, and from then on it keeps itself up to date.
 
 If you installed from source, you can still update from the terminal:
 
@@ -112,7 +114,7 @@ Scans `~/Games`, `~/GOG Games`, Lutris and Heroic folders, `~/.wine`, Bottles an
 <td width="50%" valign="top">
 
 ### 📥 Watches your Downloads
-Download a `setup.exe` and it asks once: **Install?** The installer runs in its own Windows prefix, and the game appears in your library when it finishes. It looks inside folders too (up to four levels down), so an unzipped game or a GOG installer in its own folder gets an *Add to library?* or *Install?* prompt. It never offers uninstallers or the DirectX and Visual C++ setups that games ship with.
+Download a `setup.exe` and it asks once: **Install?** The installer runs in its own Windows prefix, and the game appears in your library when it finishes. It looks inside folders too (up to four levels down), so an unzipped game or a GOG installer in its own folder gets an *Add to library?* or *Install?* prompt. It never offers uninstallers or the DirectX and Visual C++ setups that games ship with. While any installer is running, even one you started yourself or a game's own setup, it waits: no prompts pop up over it and its prefix isn't scanned until it's done.
 
 </td>
 </tr>
@@ -144,6 +146,34 @@ Launch options, which Proton to use, **winetricks** for DirectX, .NET and Visual
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+### 💾 Brings your saves along
+Played a game before through Steam, `~/.wine`, Bottles, Lutris or Heroic? After its first run here, the launcher finds that game's saves in your other prefixes, matching folders by the game's name or its developer, and offers to copy them over. Whatever was already there is kept as a backup. **Properties → Find saves** searches again any time. *New in v1.1.*
+
+</td>
+<td valign="top">
+
+### 🔄 Updates itself
+When it starts, the launcher checks for a new release, downloads it, verifies its checksum and swaps it in. Click **Restart** and you're on the new version. No terminal, no revisiting GitHub. Turn it off under **Updates → SimpleGamesLinux**. *New in v1.1.*
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🔧 Mods for Stardew Valley
+Have Stardew Valley in your library and a **Mods** tab shows up. One click installs [SMAPI](https://github.com/Pathoschild/SMAPI) (the latest release, for the Linux or the Windows version of the game), then drop mod `.zip` files or folders in, or browse for them. Mods can be turned off without deleting them, and adding a newer version replaces the old one. The tab only appears when a game with mod support is in your library. *New in v1.2.*
+
+</td>
+<td valign="top">
+
+### ⏹️ Stop a game
+A game froze or won't close? Right-click it → **Stop**. It ends the game and everything it started (launchers, the Wine processes in its prefix), asking nicely first and forcing it after a few seconds. Works for Steam games too. *New in v1.2.*
+
+</td>
+</tr>
 </table>
 
 ## Screenshots
@@ -158,12 +188,20 @@ Launch options, which Proton to use, **winetricks** for DirectX, .NET and Visual
 <td align="center"><sub><b>Properties.</b> Launch options, Proton version, winetricks, logs.</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/updates.png" alt="Updates tab: Proton Experimental, GE-Proton, installed versions, system packages"></td>
+<td><img src="docs/screenshots/updates.png" alt="Updates tab: SimpleGamesLinux, Proton Experimental, Proton-CachyOS, GE-Proton"></td>
 <td><img src="docs/screenshots/settings.png" alt="Settings tab: default compatibility tool, scan options, folders"></td>
 </tr>
 <tr>
-<td align="center"><sub><b>Updates.</b> Proton Experimental, GE-Proton and system packages.</sub></td>
+<td align="center"><sub><b>Updates.</b> The launcher itself, Proton Experimental, Proton-CachyOS, GE-Proton and system packages.</sub></td>
 <td align="center"><sub><b>Settings.</b> Default Proton, scanning and where files are kept.</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/mods.png" alt="The Mods tab for Stardew Valley: SMAPI installed, a drop area for mods, the list of installed mods with on/off checkboxes"></td>
+<td><img src="docs/screenshots/stop-menu.png" alt="Right-click menu on a running game with Stop at the top"></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Mods.</b> SMAPI in one click, drop mods in, turn them on and off.</sub></td>
+<td align="center"><sub><b>Stop.</b> Ends a running game and everything it started.</sub></td>
 </tr>
 </table>
 
@@ -226,6 +264,12 @@ Arch's `wine` package needs the `[multilib]` repo. Enable it in `/etc/pacman.con
 <summary><b>umu-launcher isn't available on Debian/Ubuntu.</b></summary>
 
 It isn't in their repos. Grab the `.deb` from [umu-launcher's releases](https://github.com/Open-Wine-Components/umu-launcher/releases). Without it, GE-Proton and Steam's Proton still run directly, but Proton-CachyOS isn't used by default because it's built for Steam's runtime, which umu provides.
+</details>
+
+<details>
+<summary><b>Stardew Valley mods don't load when I start it from Steam.</b></summary>
+
+On Linux, installing SMAPI makes Steam start it automatically. If Steam runs the Windows version through Proton, the **Mods** tab shows a line to paste into Stardew Valley's launch options in Steam (it has a **Copy** button). Games you start from SimpleGamesLinux need nothing: it starts SMAPI for you, and **Start without mods** in the Mods tab starts the plain game.
 </details>
 
 <details>

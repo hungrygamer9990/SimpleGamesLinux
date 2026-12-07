@@ -4,7 +4,9 @@ use crate::art;
 use crate::deps;
 use crate::launch::{self, LaunchEnv};
 use crate::model::*;
+use crate::mods::{self, ModInfo, ModTarget, Platform, SmapiRelease};
 use crate::paths::Paths;
+use crate::procs;
 use crate::proton::{self, Flavor, ProtonInstall, ProtonKind, Resolved};
 use crate::saves::{self, SaveCandidate};
 use crate::scan::{self, DownloadFind, ExeType};
@@ -57,6 +59,15 @@ enum Msg {
     AppLatest(Result<AppRelease, String>, bool),
     AppProgress(u64, u64),
     AppUpdated(Result<String, String>),
+    /// A game's processes were stopped (how many were running).
+    Stopped(String, usize),
+    SmapiLatest(Result<SmapiRelease, String>),
+    SmapiProgress(u64, u64),
+    SmapiInstalled(Result<String, String>),
+    /// Mod files picked with Browse… (several at once).
+    PickedMods(Vec<PathBuf>),
+    /// Each dropped/picked file and the mods it added (or why it didn't).
+    ModsAdded(Vec<(String, Result<Vec<String>, String>)>),
 }
 
 #[derive(Clone)]
@@ -69,6 +80,8 @@ enum Pick {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Library,
+    /// Only shown when a game with mod support is in the library.
+    Mods,
     Updates,
     Settings,
 }
@@ -99,6 +112,25 @@ struct SavePrompt {
     id: String,
     found: Vec<SaveCandidate>,
     selected: Vec<bool>,
+}
+
+/// The Mods tab, showing one game's mods.
+struct ModsDialog {
+    id: String,
+    target: ModTarget,
+    loader_version: Option<String>,
+    mods: Vec<ModInfo>,
+    /// What the last add did, per file: (file name, message, is error).
+    results: Vec<(String, String, bool)>,
+    adding: bool,
+}
+
+/// SMAPI's newest release and any download in progress.
+#[derive(Default)]
+struct SmapiState {
+    latest: Option<Result<SmapiRelease, String>>,
+    checking: bool,
+    progress: Option<(u64, u64)>,
 }
 
 /// An installer that's running.
@@ -134,6 +166,8 @@ enum CardAction {
     ChooseArt(String),
     RefreshArt(String),
     Remove(String),
+    Stop(String),
+    Mods(String),
 }
 
 /// Snapshot of what a card needs, so drawing doesn't borrow the library.
@@ -143,7 +177,10 @@ struct CardView {
     subtitle: String,
     art: Option<PathBuf>,
     running: bool,
+    stopping: bool,
     missing: bool,
+    /// Shows "Mods…" in the right-click menu.
+    moddable: bool,
 }
 
 pub struct App {
@@ -179,6 +216,17 @@ pub struct App {
     add: Option<AddDialog>,
     props: Option<PropsDialog>,
     last_downloads_check: Instant,
+    /// What's running on the system (installers, busy prefixes, Steam games), refreshed
+    /// every few seconds.
+    activity: procs::Activity,
+    last_activity_check: Instant,
+    /// Process group of each game we started, for Stop.
+    pgids: HashMap<String, u32>,
+    stopping: HashSet<String>,
+    /// Which games have mod support, worked out once per game (it looks at files).
+    moddable: HashMap<String, Option<ModTarget>>,
+    mods: Option<ModsDialog>,
+    smapi: SmapiState,
 }
 
 impl App {
@@ -254,6 +302,13 @@ impl App {
             add: None,
             props: None,
             last_downloads_check: Instant::now(),
+            activity: procs::snapshot(),
+            last_activity_check: Instant::now(),
+            pgids: HashMap::new(),
+            stopping: HashSet::new(),
+            moddable: HashMap::new(),
+            mods: None,
+            smapi: SmapiState::default(),
         };
         let need_art: Vec<String> = app
             .lib
@@ -395,12 +450,15 @@ impl App {
             extra_dirs: self.lib.settings.extra_scan_dirs.clone(),
             watch_downloads: self.lib.settings.watch_downloads,
             skip_prefixes: self.installing.iter().map(|i| i.prefix.clone()).collect(),
+            watch_processes: true,
         };
         self.spawn(move || Msg::Scanned(scan::scan(&cfg)));
     }
 
     fn on_scanned(&mut self, out: scan::ScanOutput) {
         self.scanning = false;
+        self.moddable.clear();
+        let waited_for = out.installer_running.clone();
         // Forget scanned games that were uninstalled.
         let steam_now: HashSet<&str> = out
             .games
@@ -430,11 +488,16 @@ impl App {
         }
         self.dirty |= removed > 0 || !added.is_empty();
         self.refresh_tools();
-        let msg = match added.len() {
+        let mut msg = match added.len() {
             0 => "Scan finished. No new games found.".to_string(),
             1 => "Scan finished. Found 1 new game.".to_string(),
             n => format!("Scan finished. Found {n} new games."),
         };
+        if let Some(installer) = waited_for {
+            msg.push_str(&format!(
+                " ({installer} is still running, so its prefix and Downloads were left alone; scan again once it's done.)"
+            ));
+        }
         self.set_status(msg, false);
     }
 
@@ -450,8 +513,13 @@ impl App {
 
     fn check_downloads(&mut self) {
         self.last_downloads_check = Instant::now();
-        // Paused while an installer runs: it may be unpacking files into Downloads.
-        if !self.lib.settings.watch_downloads || !self.installing.is_empty() {
+        self.refresh_activity();
+        // Paused while any installer runs (ours, or one started some other way): it may
+        // be unpacking files into Downloads.
+        if !self.lib.settings.watch_downloads
+            || !self.installing.is_empty()
+            || self.activity.installing()
+        {
             return;
         }
         for f in scan::scan_downloads(&self.paths.downloads(), scan::SETTLE_TIME) {
@@ -494,6 +562,24 @@ impl App {
         }
     }
 
+    fn refresh_activity(&mut self) {
+        self.activity = procs::snapshot();
+        self.last_activity_check = Instant::now();
+    }
+
+    /// The mod support a game has, if any (worked out once, then remembered).
+    fn mod_target(&mut self, id: &str) -> Option<ModTarget> {
+        if let Some(t) = self.moddable.get(id) {
+            return t.clone();
+        }
+        let t = self
+            .lib
+            .get(id)
+            .and_then(|g| mods::detect(g, &self.steam_roots));
+        self.moddable.insert(id.to_string(), t.clone());
+        t
+    }
+
     // ---------- launching ----------
 
     fn play(&mut self, id: &str) {
@@ -515,6 +601,13 @@ impl App {
             return;
         }
         let args = launch::split_args(&game.args);
+        // With SMAPI installed, start it instead of the game (it starts the game).
+        let target = self.mod_target(id);
+        let modded = match &target {
+            Some(t) if game.mods_off => t.plain_exe(),
+            Some(t) => t.modded_exe(),
+            None => None,
+        };
         let cmd = match &game.kind {
             GameKind::Steam { appid } => {
                 let mut cmd = launch::steam_uri_command(&format!("steam://rungameid/{appid}"));
@@ -529,18 +622,40 @@ impl App {
                 }
                 return;
             }
-            GameKind::Native { exe } => Ok(launch::native_command(exe, &args)),
+            GameKind::Native { exe } => Ok(launch::native_command(
+                modded.as_deref().unwrap_or(exe),
+                &args,
+            )),
             GameKind::Windows { exe, prefix } => match self.resolve(&game.runner) {
-                Some(runner) => launch::windows_command(&self.env, exe, &args, prefix, &runner, id),
+                Some(runner) => launch::windows_command(
+                    &self.env,
+                    modded.as_deref().unwrap_or(exe),
+                    &args,
+                    prefix,
+                    &runner,
+                    id,
+                ),
                 None => Err("No Proton or Wine found. Get one from the Updates tab.".to_string()),
             },
         };
         let log = self.paths.logs.join(format!("{id}.log"));
+        // Its own process group, so Stop can end everything it starts.
+        let cmd = cmd.map(|mut c| {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+            c
+        });
         match cmd.and_then(|cmd| launch::spawn_logged(cmd, &log)) {
             Ok(mut child) => {
                 self.running.insert(id.to_string(), Instant::now());
+                self.pgids.insert(id.to_string(), child.id());
                 self.mark_played(id);
-                self.set_status(format!("Starting {}…", game.name), false);
+                let with = if modded.is_some() && !game.mods_off {
+                    " with SMAPI"
+                } else {
+                    ""
+                };
+                self.set_status(format!("Starting {}{with}…", game.name), false);
                 let id = id.to_string();
                 let started = Instant::now();
                 self.spawn(move || {
@@ -565,6 +680,8 @@ impl App {
 
     fn on_exited(&mut self, id: String, secs: u64, code: Option<i32>) {
         self.running.remove(&id);
+        self.pgids.remove(&id);
+        let stopped = self.stopping.remove(&id);
         let Some(g) = self.lib.get_mut(&id) else {
             return;
         };
@@ -580,7 +697,9 @@ impl App {
         if look_for_saves {
             let _ = self.find_saves(&id, true);
         }
-        if code != Some(0) && secs < 15 {
+        if stopped {
+            self.set_status(format!("Stopped {name}."), false);
+        } else if code != Some(0) && secs < 15 {
             self.set_status(
                 format!(
                     "{name} closed right away (exit code {}). Its log is in Properties → Open log.",
@@ -986,6 +1105,50 @@ impl App {
                         Err(e) => self.set_status(format!("Launcher update failed: {e}"), true),
                     }
                 }
+                Msg::Stopped(id, n) => {
+                    self.refresh_activity();
+                    let name = self
+                        .lib
+                        .get(&id)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default();
+                    // Games we started also report Exited; Steam games don't, so finish here.
+                    if !self.running.contains_key(&id) {
+                        self.stopping.remove(&id);
+                        if n == 0 {
+                            self.set_status(format!("{name} wasn't running."), false);
+                        } else {
+                            self.set_status(format!("Stopped {name}."), false);
+                        }
+                    }
+                }
+                Msg::SmapiLatest(r) => {
+                    self.smapi.checking = false;
+                    self.smapi.latest = Some(r);
+                }
+                Msg::SmapiProgress(done, total) => self.smapi.progress = Some((done, total)),
+                Msg::SmapiInstalled(r) => {
+                    self.smapi.progress = None;
+                    self.refresh_mods();
+                    match r {
+                        Ok(v) => self.set_status(format!("SMAPI {v} is installed."), false),
+                        Err(e) => self.set_status(format!("SMAPI install failed: {e}"), true),
+                    }
+                }
+                Msg::PickedMods(paths) => self.add_mods(paths),
+                Msg::ModsAdded(results) => {
+                    if let Some(d) = &mut self.mods {
+                        d.adding = false;
+                        d.results = results
+                            .into_iter()
+                            .map(|(file, r)| match r {
+                                Ok(names) => (file, format!("Added {}", names.join(", ")), false),
+                                Err(e) => (file, e, true),
+                            })
+                            .collect();
+                    }
+                    self.refresh_mods();
+                }
                 Msg::SavesImported { id, result } => {
                     self.saves_busy.remove(&id);
                     let name = self
@@ -1045,18 +1208,30 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("SimpleGamesLinux")
-                    .size(18.0)
-                    .strong()
-                    .color(ACCENT),
+            ui.add_space(2.0);
+            ui.add(
+                egui::Image::from_bytes(
+                    "bytes://simplegameslinux-icon.png",
+                    include_bytes!("../assets/simplegameslinux.png"),
+                )
+                .fit_to_exact_size(Vec2::splat(26.0)),
             );
-            ui.add_space(16.0);
-            for (tab, label) in [
-                (Tab::Library, "Library"),
-                (Tab::Updates, "Updates"),
-                (Tab::Settings, "Settings"),
-            ] {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(
+                RichText::new("SimpleGames")
+                    .size(17.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.label(RichText::new("Linux").size(17.0).color(ACCENT));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(20.0);
+            let mut tabs = vec![(Tab::Library, "Library")];
+            if self.any_moddable() {
+                tabs.push((Tab::Mods, "Mods"));
+            }
+            tabs.extend([(Tab::Updates, "Updates"), (Tab::Settings, "Settings")]);
+            for (tab, label) in tabs {
                 if ui
                     .selectable_label(self.tab == tab, RichText::new(label).size(15.0))
                     .clicked()
@@ -1101,6 +1276,14 @@ impl App {
             for install in &self.installing {
                 ui.spinner();
                 ui.label(format!("Installing {}", install.name));
+                ui.separator();
+            }
+            if self.installing.is_empty()
+                && let Some(name) = &self.activity.installer
+            {
+                ui.spinner();
+                ui.label(format!("Waiting for {name} to finish"))
+                    .on_hover_text("An installer is running, so Downloads prompts and scanning its prefix wait until it's done");
                 ui.separator();
             }
             if !self.running.is_empty() {
@@ -1166,6 +1349,10 @@ impl App {
             return;
         }
 
+        let ids: Vec<String> = self.lib.games.iter().map(|g| g.id.clone()).collect();
+        for id in &ids {
+            self.mod_target(id);
+        }
         let query = normalize(&self.search);
         let mut games: Vec<&Game> = self
             .lib
@@ -1188,8 +1375,11 @@ impl App {
                     name: g.name.clone(),
                     subtitle,
                     art: g.art.clone().filter(|a| a.exists()),
-                    running: self.running.contains_key(&g.id),
+                    running: self.running.contains_key(&g.id)
+                        || matches!(g.kind, GameKind::Steam { appid } if self.activity.steam_running.contains(&appid)),
+                    stopping: self.stopping.contains(&g.id),
                     missing: g.is_missing(),
+                    moddable: self.moddable.get(&g.id).is_some_and(Option::is_some),
                 }
             })
             .collect();
@@ -1225,9 +1415,42 @@ impl App {
         }
     }
 
+    /// Ends a game and everything it started, off the UI thread.
+    fn stop_game(&mut self, id: &str) {
+        let Some(game) = self.lib.get(id).cloned() else {
+            return;
+        };
+        if !self.stopping.insert(id.to_string()) {
+            return;
+        }
+        let pgid = self.pgids.get(id).copied();
+        let prefix = game.prefix().map(Path::to_path_buf);
+        let wineserver = match self.resolve(&game.runner) {
+            Some(Resolved::Proton(p)) => p.wine_bin("wineserver"),
+            _ => deps::which("wineserver"),
+        };
+        let steam_appid = match game.kind {
+            GameKind::Steam { appid } => Some(appid),
+            _ => None,
+        };
+        self.set_status(format!("Stopping {}…", game.name), false);
+        let id = id.to_string();
+        self.spawn(move || {
+            let n = procs::stop(&procs::StopTarget {
+                pgid,
+                prefix: prefix.as_deref(),
+                wineserver,
+                steam_appid,
+            });
+            Msg::Stopped(id, n)
+        });
+    }
+
     fn card_action(&mut self, action: CardAction) {
         match action {
             CardAction::Play(id) => self.play(&id),
+            CardAction::Stop(id) => self.stop_game(&id),
+            CardAction::Mods(id) => self.open_mods(&id),
             CardAction::Props(id) => {
                 if let Some(g) = self.lib.get(&id) {
                     self.props = Some(PropsDialog {
@@ -1815,8 +2038,12 @@ impl App {
             self.props_dialog(ctx);
         } else if self.save_prompt.is_some() {
             self.save_dialog(ctx);
-        } else if !self.prompts.is_empty() && self.installing.is_empty() {
-            // Wait until installers finish before asking about anything new.
+        } else if !self.prompts.is_empty()
+            && self.installing.is_empty()
+            && !self.activity.installing()
+        {
+            // Wait until installers finish (any installer, not just ours) before asking
+            // about anything new, so a prompt never pops up over a setup window.
             self.download_prompt(ctx);
         }
     }
@@ -1874,6 +2101,410 @@ impl App {
             self.dirty = true;
         } else if let Some(a) = answer {
             self.answer_prompt(a);
+        }
+    }
+
+    // ---------- mods ----------
+
+    /// Works out mod support for every game (cached, so cheap after the first time).
+    fn any_moddable(&mut self) -> bool {
+        let ids: Vec<String> = self.lib.games.iter().map(|g| g.id.clone()).collect();
+        let mut any = false;
+        for id in ids {
+            any |= self.mod_target(&id).is_some();
+        }
+        any
+    }
+
+    /// Moddable games in the library, by name.
+    fn moddable_games(&mut self) -> Vec<(String, String)> {
+        let mut games: Vec<(String, String)> = self
+            .lib
+            .games
+            .iter()
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect();
+        games.retain(|(id, _)| self.mod_target(id).is_some());
+        games.sort_by_key(|(_, name)| name.to_lowercase());
+        games
+    }
+
+    /// Keeps the Mods tab pointing at a moddable game, and leaves it if none is left.
+    fn check_mods_tab(&mut self) {
+        if self.tab != Tab::Mods {
+            return;
+        }
+        let games = self.moddable_games();
+        let current_ok = self
+            .mods
+            .as_ref()
+            .is_some_and(|d| games.iter().any(|(id, _)| *id == d.id));
+        if current_ok {
+            return;
+        }
+        match games.first() {
+            Some((id, _)) => {
+                let id = id.clone();
+                self.open_mods(&id);
+            }
+            None => {
+                self.mods = None;
+                self.tab = Tab::Library;
+            }
+        }
+    }
+
+    /// Shows a game's mods in the Mods tab.
+    fn open_mods(&mut self, id: &str) {
+        let Some(target) = self.mod_target(id) else {
+            return;
+        };
+        self.tab = Tab::Mods;
+        self.mods = Some(ModsDialog {
+            id: id.to_string(),
+            loader_version: target.loader_version(),
+            mods: mods::list(&target.mods_dir()),
+            target,
+            results: Vec::new(),
+            adding: false,
+        });
+        if self.smapi.latest.is_none() && !self.smapi.checking {
+            self.smapi.checking = true;
+            self.spawn(|| Msg::SmapiLatest(mods::fetch_latest_smapi()));
+        }
+    }
+
+    fn refresh_mods(&mut self) {
+        if let Some(d) = &mut self.mods {
+            d.loader_version = d.target.loader_version();
+            d.mods = mods::list(&d.target.mods_dir());
+        }
+    }
+
+    fn game_running(&self, id: &str) -> bool {
+        self.running.contains_key(id)
+            || self.lib.get(id).is_some_and(|g| {
+                matches!(g.kind, GameKind::Steam { appid } if self.activity.steam_running.contains(&appid))
+            })
+    }
+
+    /// Adds dropped or picked files/folders as mods, in the background.
+    fn add_mods(&mut self, paths: Vec<PathBuf>) {
+        let Some(d) = &mut self.mods else { return };
+        if paths.is_empty() || d.adding {
+            return;
+        }
+        d.adding = true;
+        d.results.clear();
+        let mods_dir = d.target.mods_dir();
+        self.spawn(move || {
+            Msg::ModsAdded(
+                paths
+                    .iter()
+                    .map(|p| {
+                        let name = p
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        (name, mods::add(p, &mods_dir))
+                    })
+                    .collect(),
+            )
+        });
+    }
+
+    fn pick_mods(&self, folder: bool) {
+        let start = self.paths.downloads();
+        self.spawn(move || {
+            let dialog = rfd::FileDialog::new().set_directory(start);
+            let picked = if folder {
+                dialog
+                    .set_title("Choose a mod folder")
+                    .pick_folder()
+                    .map(|p| vec![p])
+            } else {
+                dialog
+                    .set_title("Choose mod .zip files")
+                    .add_filter("Mods", &["zip"])
+                    .pick_files()
+            };
+            Msg::PickedMods(picked.unwrap_or_default())
+        });
+    }
+
+    fn install_smapi(&mut self, rel: SmapiRelease) {
+        let Some(d) = &self.mods else { return };
+        if self.smapi.progress.is_some() {
+            return;
+        }
+        self.smapi.progress = Some((0, rel.size));
+        let target = d.target.clone();
+        let scratch = self.paths.data.join("downloads");
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.spawn(move || {
+            Msg::SmapiInstalled(mods::install_smapi(
+                &rel,
+                &target,
+                &scratch,
+                |done, total| {
+                    let _ = tx.send(Msg::SmapiProgress(done, total));
+                    ctx.request_repaint();
+                },
+            ))
+        });
+    }
+
+    fn mods_tab(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let games = self.moddable_games();
+        let Some(d) = self.mods.as_ref() else { return };
+        let id = d.id.clone();
+        let Some(game) = self.lib.get(&id).cloned() else {
+            self.mods = None;
+            return;
+        };
+        let running = self.game_running(&id);
+        // Files dropped on the window go into Mods (only while this tab is open).
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if !dropped.is_empty() && !running {
+            self.add_mods(dropped);
+        }
+
+        let latest = match &self.smapi.latest {
+            Some(Ok(rel)) => Some(rel.clone()),
+            _ => None,
+        };
+        let latest_error = match &self.smapi.latest {
+            Some(Err(e)) => Some(e.clone()),
+            _ => None,
+        };
+        let checking = self.smapi.checking;
+        let progress = self.smapi.progress;
+        let d = self.mods.as_ref().unwrap();
+        let loader = d.target.game.loader();
+        let mut action: Option<&str> = None;
+        let mut toggle: Option<(ModInfo, bool)> = None;
+        let mut mods_off = game.mods_off;
+
+        let mut pick: Option<String> = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width(760.0);
+            ui.add_space(8.0);
+            // More than one moddable game (say, Steam and GOG copies): pick which.
+            if games.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    for (gid, name) in &games {
+                        if ui.selectable_label(*gid == id, name).clicked() && *gid != id {
+                            pick = Some(gid.clone());
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            ui.label(RichText::new(&game.name).size(18.0).strong());
+            ui.label(RichText::new(match d.target.platform {
+                Platform::Linux => "Linux version",
+                Platform::Windows => "Windows version (runs through Proton/Wine)",
+            }).weak());
+            ui.add_space(8.0);
+
+            // SMAPI
+            section(ui, loader, |ui| {
+                ui.horizontal(|ui| {
+                    match &d.loader_version {
+                        Some(v) => {
+                            ui.label(RichText::new(format!("✔ {loader} {v} is installed")).color(OK));
+                        }
+                        None => {
+                            ui.label(format!("{loader} isn't installed. Stardew mods need it."));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some((done, total)) = progress {
+                            ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                                .desired_width(160.0)
+                                .text(format!("{} / {} MB", done / 1_048_576, total / 1_048_576)));
+                        } else if checking {
+                            ui.spinner();
+                        } else if let Some(rel) = &latest {
+                            let newer = d.loader_version.as_deref().is_none_or(|v| selfupdate::newer(&rel.tag, v));
+                            let label = match &d.loader_version {
+                                None => format!("Install {loader} {}", rel.tag),
+                                Some(_) if newer => format!("Update to {}", rel.tag),
+                                Some(_) => "Reinstall".to_string(),
+                            };
+                            let button = egui::Button::new(if newer { RichText::new(label).strong() } else { RichText::new(label) });
+                            if ui.add_enabled(!running, button)
+                                .on_disabled_hover_text("Close the game first")
+                                .on_hover_text("Downloads SMAPI from its GitHub releases (Pathoschild/SMAPI)")
+                                .clicked()
+                            {
+                                action = Some("install");
+                            }
+                        } else if latest_error.is_some() && ui.button("⟳ Retry").clicked() {
+                            action = Some("recheck");
+                        }
+                    });
+                });
+                if let Some(e) = &latest_error {
+                    ui.label(RichText::new(format!("Couldn't check for {loader}: {e}")).small().color(ERROR));
+                }
+                if d.loader_version.is_some() {
+                    if d.target.via_steam {
+                        match d.target.steam_launch_options() {
+                            Some(opts) => {
+                                ui.label("Steam starts this game, so set its launch options (Steam → Stardew Valley → Properties) to:");
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(opts).monospace().small()).truncate());
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(opts.to_string());
+                                    }
+                                });
+                            }
+                            None => {
+                                ui.label(RichText::new("Steam starts SMAPI automatically now.").weak());
+                            }
+                        }
+                    } else {
+                        ui.checkbox(&mut mods_off, "Start without mods (plain game)");
+                    }
+                }
+            });
+
+            // Adding mods
+            section(ui, "Add mods", |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 92.0), Sense::hover());
+                let stroke_color = if hovering && !running { ACCENT } else { ui.visuals().weak_text_color() };
+                let painter = ui.painter_at(rect.expand(2.0));
+                painter.rect_filled(rect, 8.0, if hovering && !running {
+                    ACCENT.gamma_multiply(0.12)
+                } else {
+                    ui.visuals().extreme_bg_color
+                });
+                painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.5, stroke_color), egui::StrokeKind::Inside);
+                let text = if running {
+                    "Close the game before changing mods".to_string()
+                } else if d.adding {
+                    "Adding…".to_string()
+                } else if hovering {
+                    "Drop to add".to_string()
+                } else {
+                    "Drop mod .zip files or folders here".to_string()
+                };
+                painter.text(rect.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, text, FontId::proportional(16.0), stroke_color);
+                painter.text(
+                    rect.center() + Vec2::new(0.0, 14.0),
+                    Align2::CENTER_CENTER,
+                    "Downloads from Nexus Mods and similar sites. Updating a mod is the same: add the new version.",
+                    FontId::proportional(12.0),
+                    ui.visuals().weak_text_color(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!running && !d.adding, egui::Button::new("📁 Browse for .zip files…")).clicked() {
+                        action = Some("browse");
+                    }
+                    if ui.add_enabled(!running && !d.adding, egui::Button::new("📂 Add a mod folder…")).clicked() {
+                        action = Some("browse-folder");
+                    }
+                    if d.adding {
+                        ui.spinner();
+                    }
+                });
+                for (file, msg, error) in &d.results {
+                    let color = if *error { ERROR } else { OK };
+                    ui.add(egui::Label::new(RichText::new(format!("{file}: {msg}")).small().color(color)).wrap());
+                }
+            });
+
+            // Installed mods
+            let count = d.mods.len();
+            let on = d.mods.iter().filter(|m| m.enabled).count();
+            section(ui, &format!("Installed mods ({on} of {count} on)"), |ui| {
+                if d.mods.is_empty() {
+                    ui.label(RichText::new("No mods yet.").weak());
+                }
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for m in &d.mods {
+                        ui.horizontal(|ui| {
+                            let mut enabled = m.enabled;
+                            if ui.add_enabled(!running, egui::Checkbox::without_text(&mut enabled))
+                                .on_hover_text(if m.enabled { "Turn off (keeps the files)" } else { "Turn on" })
+                                .changed()
+                            {
+                                toggle = Some((m.clone(), enabled));
+                            }
+                            let name = RichText::new(&m.name).strong();
+                            ui.label(if m.enabled { name } else { name.weak() });
+                            let mut detail = String::new();
+                            if !m.version.is_empty() {
+                                detail.push_str(&m.version);
+                            }
+                            if !m.author.is_empty() {
+                                if !detail.is_empty() {
+                                    detail.push_str(" · ");
+                                }
+                                detail.push_str(&format!("by {}", m.author));
+                            }
+                            ui.label(RichText::new(detail).small().weak());
+                        });
+                    }
+                });
+            });
+
+            if ui.button("📂 Open Mods folder").clicked() {
+                action = Some("folder");
+            }
+            ui.add_space(8.0);
+        });
+        if let Some(gid) = pick {
+            self.open_mods(&gid);
+            return;
+        }
+
+        if mods_off != game.mods_off
+            && let Some(g) = self.lib.get_mut(&id)
+        {
+            g.mods_off = mods_off;
+            self.dirty = true;
+        }
+        if let Some((m, on)) = toggle {
+            if let Err(e) = mods::set_enabled(&m, on) {
+                self.set_status(format!("Couldn't change {}: {e}", m.name), true);
+            }
+            self.refresh_mods();
+        }
+        match action {
+            Some("install") => {
+                if let Some(rel) = latest {
+                    self.install_smapi(rel);
+                }
+            }
+            Some("recheck") => {
+                self.smapi.checking = true;
+                self.smapi.latest = None;
+                self.spawn(|| Msg::SmapiLatest(mods::fetch_latest_smapi()));
+            }
+            Some("browse") => self.pick_mods(false),
+            Some("browse-folder") => self.pick_mods(true),
+            Some("folder") => {
+                if let Some(d) = &self.mods {
+                    let dir = d.target.mods_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    launch::open_path(&dir);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2152,12 +2783,22 @@ impl eframe::App for App {
         self.process_messages();
         if self.last_downloads_check.elapsed() > Duration::from_secs(30) {
             self.check_downloads();
+        } else if self.last_activity_check.elapsed() > Duration::from_secs(3) {
+            self.refresh_activity();
         }
-        ctx.request_repaint_after(Duration::from_secs(30));
+        // Look more often while something could change soon: a prompt that must hide
+        // when an installer starts, a game running (for Stop), or a download in progress.
+        let busy = !self.running.is_empty()
+            || !self.prompts.is_empty()
+            || self.activity.installing()
+            || !self.activity.steam_running.is_empty()
+            || self.smapi.progress.is_some();
+        ctx.request_repaint_after(Duration::from_secs(if busy { 3 } else { 30 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.check_mods_tab();
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(3.0);
@@ -2166,6 +2807,7 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Library => self.library_tab(ui),
+            Tab::Mods => self.mods_tab(ui),
             Tab::Updates => self.updates_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
@@ -2248,9 +2890,13 @@ fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
         painter.text(
             img_rect.center(),
             Align2::CENTER_CENTER,
-            "▶ Running",
+            if card.stopping {
+                "Stopping…"
+            } else {
+                "▶ Running"
+            },
             FontId::proportional(18.0),
-            OK,
+            if card.stopping { ERROR } else { OK },
         );
     } else if hovered {
         painter.rect_filled(img_rect, 8.0, Color32::from_black_alpha(110));
@@ -2299,8 +2945,27 @@ fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
     }
     resp.context_menu(|ui| {
         let id = || card.id.clone();
-        if ui.button("▶ Play").clicked() {
+        if card.running {
+            let label = if card.stopping {
+                "■ Stopping…"
+            } else {
+                "■ Stop"
+            };
+            if ui
+                .add_enabled(
+                    !card.stopping,
+                    egui::Button::new(RichText::new(label).color(ERROR)),
+                )
+                .on_hover_text("End the game and everything it started")
+                .clicked()
+            {
+                action = Some(CardAction::Stop(id()));
+            }
+        } else if ui.button("▶ Play").clicked() {
             action = Some(CardAction::Play(id()));
+        }
+        if card.moddable && ui.button("🔧 Mods…").clicked() {
+            action = Some(CardAction::Mods(id()));
         }
         if ui.button("⚙ Properties…").clicked() {
             action = Some(CardAction::Props(id()));

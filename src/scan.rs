@@ -14,6 +14,10 @@ pub struct ScanConfig {
     /// Prefixes an installer is writing into right now; scanning them would add
     /// half-installed games.
     pub skip_prefixes: Vec<PathBuf>,
+    /// Also skip every prefix with a Windows program running in it (an installer the
+    /// user started some other way, or a game's own setup/launcher), and leave Downloads
+    /// alone while any installer runs. Looked up when the scan starts.
+    pub watch_processes: bool,
 }
 
 /// Files changed more recently than this are probably still downloading, unpacking or
@@ -24,6 +28,8 @@ pub const SETTLE_TIME: Duration = Duration::from_secs(15);
 pub struct ScanOutput {
     pub games: Vec<Game>,
     pub downloads: Vec<DownloadFind>,
+    /// An installer was running somewhere, so busy prefixes and Downloads were skipped.
+    pub installer_running: Option<String>,
 }
 
 /// An .exe sitting in Downloads that we'll ask about once.
@@ -47,6 +53,16 @@ pub enum ExeType {
 pub fn scan(cfg: &ScanConfig) -> ScanOutput {
     let home = &cfg.paths.home;
     let mut out = ScanOutput::default();
+    let activity = if cfg.watch_processes {
+        crate::procs::snapshot()
+    } else {
+        Default::default()
+    };
+    let skip: Vec<PathBuf> = cfg
+        .skip_prefixes
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
 
     // 1. Steam games.
     for app in steam::installed_games(&cfg.steam_roots) {
@@ -81,14 +97,16 @@ pub fn scan(cfg: &ScanConfig) -> ScanOutput {
     }
     for p in prefixes {
         if let Some(pfx) = wine_prefix_in(&p)
-            && !cfg.skip_prefixes.contains(&pfx)
+            && !skip.contains(&std::fs::canonicalize(&pfx).unwrap_or_else(|_| pfx.clone()))
+            && !activity.prefix_busy(&pfx)
         {
             out.games.extend(scan_prefix(&pfx, Source::Scanned));
         }
     }
 
     // 4. Downloads.
-    if cfg.watch_downloads {
+    out.installer_running = activity.installer.clone();
+    if cfg.watch_downloads && !activity.installing() {
         out.downloads = scan_downloads(&cfg.paths.downloads(), SETTLE_TIME);
     }
 
@@ -212,12 +230,12 @@ fn walk_download_folder(
     }
 }
 
-fn is_installer_name(stem: &str) -> bool {
+pub(crate) fn is_installer_name(stem: &str) -> bool {
     (stem.contains("setup") || stem.contains("install")) && !stem.contains("unins")
 }
 
 /// Uninstallers and the runtime installers games ship with (DirectX, Visual C++, .NET...).
-fn is_support_program(stem: &str) -> bool {
+pub(crate) fn is_support_program(stem: &str) -> bool {
     const SUPPORT: &[&str] = &[
         "unins",
         "dxsetup",

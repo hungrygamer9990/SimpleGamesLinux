@@ -65,6 +65,9 @@ pub struct Game {
     /// (after its first run), so the search only happens by itself once.
     #[serde(default)]
     pub saves_checked: bool,
+    /// For a moddable game with its mod loader installed (SMAPI): start the plain game.
+    #[serde(default)]
+    pub mods_off: bool,
 }
 
 impl Game {
@@ -81,6 +84,7 @@ impl Game {
             last_played: None,
             playtime_secs: 0,
             saves_checked: false,
+            mods_off: false,
         }
     }
 

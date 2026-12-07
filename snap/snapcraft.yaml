@@ -8,7 +8,8 @@ description: |
   .exe game (run through Proton, umu-launcher or Wine) or any native Linux
   game, and launch everything from one library. It finds games you already
   have in Steam, Wine, Bottles and Lutris, keeps one prefix per game, and
-  has an Updates tab for Proton and the tools it needs.
+  has an Updates tab for Proton and the tools it needs. It can also bring a
+  game's saves over from your other Wine and Proton setups.
 
 icon: snap/gui/simplegameslinux.png
 website: https://github.com/hungrygamer9990/SimpleGamesLinux
