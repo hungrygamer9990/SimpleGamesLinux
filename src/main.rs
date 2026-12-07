@@ -14,6 +14,7 @@ mod saves;
 mod scan;
 mod selfupdate;
 mod steam;
+mod wldnd;
 
 use eframe::egui;
 

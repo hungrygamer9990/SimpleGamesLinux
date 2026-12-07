@@ -588,19 +588,17 @@ pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
             .map(|dir| place(dir, mods_dir, false))
             .collect();
     }
-    if lower.ends_with(".7z") || lower.ends_with(".rar") {
+    let seven_zip = lower.ends_with(".7z");
+    if lower.ends_with(".rar") {
         return Err(format!(
-            "{file_name}: .7z and .rar files aren't supported yet. Extract it, then drop the folder here."
+            "{file_name}: .rar files aren't supported yet. Extract it, then drop the folder here."
         ));
     }
-    if !lower.ends_with(".zip") {
+    if !lower.ends_with(".zip") && !seven_zip {
         return Err(format!(
-            "{file_name} isn't a mod (drop a .zip or a mod's folder)."
+            "{file_name} isn't a mod (drop a .zip or .7z file, or a mod's folder)."
         ));
     }
-    let file = std::fs::File::open(source).map_err(|e| format!("can't open {file_name}: {e}"))?;
-    let mut zip =
-        zip::ZipArchive::new(file).map_err(|e| format!("{file_name} isn't a valid zip: {e}"))?;
     let unpack = mods_dir.join(format!("{UNPACK}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&unpack);
     // A zip with the mod's files at its root unpacks into a folder named after the zip.
@@ -611,7 +609,17 @@ pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
         .to_string();
     let root = unpack.join(clean_folder_name(&stem));
     let result = (|| {
-        extract_all(&mut zip, &root)?;
+        if seven_zip {
+            // sevenz-rust2 refuses entries that would land outside `root`.
+            sevenz_rust2::decompress_file(source, &root)
+                .map_err(|e| format!("couldn't unpack {file_name}: {e}"))?;
+        } else {
+            let file =
+                std::fs::File::open(source).map_err(|e| format!("can't open {file_name}: {e}"))?;
+            let mut zip = zip::ZipArchive::new(file)
+                .map_err(|e| format!("{file_name} isn't a valid zip: {e}"))?;
+            extract_all(&mut zip, &root)?;
+        }
         let found = mod_folders(&root, 5);
         if found.is_empty() {
             return Err(no_mod_in(&file_name));
@@ -901,7 +909,12 @@ mod tests {
         let empty = d.join("nothing.zip");
         std::fs::write(&empty, zip_of(&[("readme.txt", b"hi")])).unwrap();
         assert!(add(&empty, &mods).unwrap_err().contains("No mod found"));
-        assert!(add(&d.join("x.7z"), &mods).unwrap_err().contains(".7z"));
+        assert!(add(&d.join("x.rar"), &mods).unwrap_err().contains(".rar"));
+        assert!(
+            add(&d.join("broken.7z"), &mods)
+                .unwrap_err()
+                .contains("couldn't unpack")
+        );
         // Zip entries can't escape the Mods folder.
         let evil = d.join("evil.zip");
         std::fs::write(
@@ -918,6 +931,34 @@ mod tests {
                 .flatten()
                 .all(|e| !e.file_name().to_string_lossy().starts_with(UNPACK))
         );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn adds_mods_from_7z_files() {
+        let d = tmp("7z");
+        let mods = d.join("Mods");
+        // Many Nexus mods come as .7z: a folder inside, or files at the archive's root.
+        let src = d.join("src");
+        manifest(
+            &src.join("in-folder/Fishing Overhaul"),
+            "Fishing Overhaul",
+            "a.fishing",
+        );
+        std::fs::write(
+            src.join("in-folder/Fishing Overhaul/FishingOverhaul.dll"),
+            b"dll",
+        )
+        .unwrap();
+        manifest(&src.join("at-root"), "Bigger Barns", "b.barns");
+        let a = d.join("Fishing Overhaul 2.0-1234.7z");
+        let b = d.join("Bigger Barns.7z");
+        sevenz_rust2::compress_to_path(src.join("in-folder"), &a).unwrap();
+        sevenz_rust2::compress_to_path(src.join("at-root"), &b).unwrap();
+        assert_eq!(add(&a, &mods).unwrap(), ["Fishing Overhaul"]);
+        assert!(mods.join("Fishing Overhaul/FishingOverhaul.dll").is_file());
+        assert_eq!(add(&b, &mods).unwrap(), ["Bigger Barns"]);
+        assert!(mods.join("Bigger Barns/manifest.json").is_file());
         let _ = std::fs::remove_dir_all(d);
     }
 

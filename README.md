@@ -164,7 +164,7 @@ When it starts, the launcher checks for a new release, downloads it, verifies it
 <td valign="top">
 
 ### 🔧 Mods for Stardew Valley
-Have Stardew Valley in your library and a **Mods** tab shows up. One click installs [SMAPI](https://github.com/Pathoschild/SMAPI) (the latest release, for the Linux or the Windows version of the game), then drop mod `.zip` files or folders in, or browse for them. Mods can be turned off without deleting them, and adding a newer version replaces the old one. The tab only appears when a game with mod support is in your library. *New in v1.2.*
+Have Stardew Valley in your library and a **Mods** tab shows up. One click installs [SMAPI](https://github.com/Pathoschild/SMAPI) (the latest release, for the Linux or the Windows version of the game), then drop mod `.zip` or `.7z` files or folders in, or browse for them. Mods can be turned off without deleting them, and adding a newer version replaces the old one. The tab only appears when a game with mod support is in your library. *New in v1.2.*
 
 </td>
 <td valign="top">

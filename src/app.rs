@@ -12,11 +12,14 @@ use crate::saves::{self, SaveCandidate};
 use crate::scan::{self, DownloadFind, ExeType};
 use crate::selfupdate::{self, AppRelease, InstallKind};
 use crate::steam;
+use crate::wldnd;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Vec2};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -227,6 +230,12 @@ pub struct App {
     moddable: HashMap<String, Option<ModTarget>>,
     mods: Option<ModsDialog>,
     smapi: SmapiState,
+    /// Drag and drop under Wayland, which winit doesn't deliver (see wldnd.rs).
+    wl_dnd: Option<Receiver<wldnd::DndEvent>>,
+    /// Tells the Wayland listener whether a drop would land anywhere (the Mods tab).
+    wl_accepting: Arc<AtomicBool>,
+    wl_hover: bool,
+    wl_dropped: Vec<PathBuf>,
 }
 
 impl App {
@@ -309,7 +318,12 @@ impl App {
             moddable: HashMap::new(),
             mods: None,
             smapi: SmapiState::default(),
+            wl_dnd: None,
+            wl_accepting: Arc::new(AtomicBool::new(false)),
+            wl_hover: false,
+            wl_dropped: Vec::new(),
         };
+        app.listen_for_wayland_drops(cc);
         let need_art: Vec<String> = app
             .lib
             .games
@@ -559,6 +573,45 @@ impl App {
                 self.queue_art(&id);
                 self.set_status(format!("Added {} to your library.", f.name), false);
             }
+        }
+    }
+
+    /// Under Wayland, take file drops ourselves (winit doesn't deliver them there).
+    fn listen_for_wayland_drops(&mut self, cc: &eframe::CreationContext<'_>) {
+        use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        let Ok(handle) = cc.display_handle() else {
+            return;
+        };
+        let RawDisplayHandle::Wayland(wayland) = handle.as_raw() else {
+            return;
+        };
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        // Safety: this is the window's own wl_display, alive as long as the app runs.
+        unsafe {
+            wldnd::spawn(
+                wayland.display.as_ptr(),
+                self.wl_accepting.clone(),
+                tx,
+                move || ctx.request_repaint(),
+            );
+        }
+        self.wl_dnd = Some(rx);
+    }
+
+    fn wayland_drops(&mut self) {
+        let Some(rx) = &self.wl_dnd else { return };
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                wldnd::DndEvent::Hover(on) => self.wl_hover = on,
+                wldnd::DndEvent::Dropped(paths) => self.wl_dropped.extend(paths),
+            }
+        }
+        let on_mods = self.tab == Tab::Mods && self.mods.is_some();
+        self.wl_accepting.store(on_mods, Ordering::Relaxed);
+        if !on_mods {
+            // A drop that raced a tab switch: don't add it later by surprise.
+            self.wl_dropped.clear();
         }
     }
 
@@ -2225,8 +2278,8 @@ impl App {
                     .map(|p| vec![p])
             } else {
                 dialog
-                    .set_title("Choose mod .zip files")
-                    .add_filter("Mods", &["zip"])
+                    .set_title("Choose mod .zip or .7z files")
+                    .add_filter("Mods", &["zip", "7z"])
                     .pick_files()
             };
             Msg::PickedMods(picked.unwrap_or_default())
@@ -2267,7 +2320,7 @@ impl App {
         };
         let running = self.game_running(&id);
         // Files dropped on the window go into Mods (only while this tab is open).
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
+        let mut dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
@@ -2275,7 +2328,8 @@ impl App {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        dropped.append(&mut self.wl_dropped);
+        let hovering = self.wl_hover || ctx.input(|i| !i.raw.hovered_files.is_empty());
         if !dropped.is_empty() && !running {
             self.add_mods(dropped);
         }
@@ -2399,7 +2453,7 @@ impl App {
                 } else if hovering {
                     "Drop to add".to_string()
                 } else {
-                    "Drop mod .zip files or folders here".to_string()
+                    "Drop mod .zip or .7z files, or folders, here".to_string()
                 };
                 painter.text(rect.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, text, FontId::proportional(16.0), stroke_color);
                 painter.text(
@@ -2411,7 +2465,7 @@ impl App {
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!running && !d.adding, egui::Button::new("📁 Browse for .zip files…")).clicked() {
+                    if ui.add_enabled(!running && !d.adding, egui::Button::new("📁 Browse for mod files…")).clicked() {
                         action = Some("browse");
                     }
                     if ui.add_enabled(!running && !d.adding, egui::Button::new("📂 Add a mod folder…")).clicked() {
@@ -2781,6 +2835,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages();
+        self.wayland_drops();
         if self.last_downloads_check.elapsed() > Duration::from_secs(30) {
             self.check_downloads();
         } else if self.last_activity_check.elapsed() > Duration::from_secs(3) {
