@@ -170,7 +170,7 @@ Have Stardew Valley or Skyrim in your library and a **Mods** tab shows up alongs
 <td valign="top">
 
 ### 📦 Nexus Collections (No Vortex Needed)
-Install Nexus Mods Collections right inside **Mods → Collections**. Free accounts work with no API key using an **IDM-style browser queue** (hands off once each download starts in `~/Downloads`, opens the next mod immediately, and applies **FOMOD** presets). Nexus Premium API keys enable one-click automatic queue downloads with live progress and **Cancel All**, plus an 18+ confirmation prompt for adult collections.
+Install Nexus Mods Collections right inside **Mods → Collections**. Free accounts work with no API key using an **Game store esque-style browser queue** (hands off once each download starts in `~/Downloads`, opens the next mod immediately, and applies **FOMOD** presets). Nexus Premium API keys enable one-click automatic queue downloads with live progress and **Cancel All**, plus an 18+ confirmation prompt for adult collections.
 
 </td>
 </tr>
@@ -316,4 +316,4 @@ cargo test
 Written in Rust with [egui](https://github.com/emilk/egui).
 
 ### Trademarks
-Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries. Steam and Proton are trademarks of Valve Corporation. Rust and the Rust logo are trademarks of the Rust Foundation. Stardew Valley is a trademark of ConcernedApe LLC. SimpleGamesLinux is an independent hobby project and is not affiliated with, endorsed by, or sponsored by Linus Torvalds, the Linux Foundation, Valve Corporation, Epic Games, the Rust Foundation, or ConcernedApe.
+Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries. Steam and Proton are trademarks of Valve Corporation. Rust and the Rust logo are trademarks of the Rust Foundation. Stardew Valley is a trademark of ConcernedApe LLC. SimpleGamesLinux is an independent hobby project and is not affiliated with, endorsed by, or sponsored by Linus Torvalds, the Linux Foundation, Valve Corporation, Epic Games, the Rust Foundation, Vortex or ConcernedApe.
