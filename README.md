@@ -26,6 +26,7 @@ Found automatically, with cover art, launched with one click.
 
 </div>
 
+
 ## Install
 
 ### Option 1: download it ready to run (fastest) *Possibly less up to date 
@@ -316,4 +317,6 @@ cargo test
 Written in Rust with [egui](https://github.com/emilk/egui).
 
 ### Trademarks
-Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries. Steam and Proton are trademarks of Valve Corporation. Rust and the Rust logo are trademarks of the Rust Foundation. Stardew Valley is a trademark of ConcernedApe LLC. SimpleGamesLinux is an independent hobby project and is not affiliated with, endorsed by, or sponsored by Linus Torvalds, the Linux Foundation, Valve Corporation, Epic Games, the Rust Foundation, Vortex or ConcernedApe.
+Linux® is the registered trademark of Linus Torvalds in the U.S. and other countries. Steam and Proton are trademarks of Valve Corporation. Rust and the Rust logo are trademarks of the Rust Foundation. Stardew Valley is a trademark of ConcernedApe LLC. SimpleGamesLinux is an independent hobby project and is not affiliated with, endorsed by, or sponsored by Linus Torvalds, the Linux Foundation, Valve Corporation, Epic Games, the Rust Foundation, Vortex, ZeniMax Media, or ConcernedApe.
+
+This launcher is not intended to subvert or circumvent copyright law. No features will be added to aid in such manners. 
