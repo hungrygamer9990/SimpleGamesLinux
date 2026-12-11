@@ -20,7 +20,7 @@ Found automatically, with cover art, launched with one click.
 
 <br>
 
-<img src="docs/screenshots/library.png" alt="The SimpleGamesLinux library: a grid of game covers, one game running" width="880">
+<img src="docs/screenshots/library.png" alt="The SimpleGamesLinux v1.4 library in COSMIC dark theme with custom window controls and mod badges" width="880">
 
 <sub>The games in these screenshots are made up for the demo.</sub>
 
@@ -163,14 +163,28 @@ When it starts, the launcher checks for a new release, downloads it, verifies it
 <tr>
 <td valign="top">
 
-### 🔧 Mods for Stardew Valley
-Have Stardew Valley in your library and a **Mods** tab shows up. One click installs [SMAPI](https://github.com/Pathoschild/SMAPI) (the latest release, for the Linux or the Windows version of the game), then drop mod `.zip` or `.7z` files or folders in, or browse for them. Mods can be turned off without deleting them, and adding a newer version replaces the old one. The tab only appears when a game with mod support is in your library. *New in v1.2.*
+### 🔧 Mods for Stardew Valley & Skyrim (SE/AE, Legendary, VR)
+Have Stardew Valley or Skyrim in your library and a **Mods** tab shows up alongside a **Moddable Games Library** grid and top switcher. Download and install **SMAPI** or **SKSE64 / SKSE / SKSEVR** with one click when ready (no framework ships bundled), drop `.zip`, `.7z`, `.rar` files or folders in, toggle mods without deleting them, and manage Skyrim's **Plugins & Load Order (`plugins.txt`)**.
 
 </td>
 <td valign="top">
 
+### 📦 Nexus Collections (No Vortex Needed)
+Install Nexus Mods Collections right inside **Mods → Collections**. Free accounts work with no API key using an **IDM-style browser queue** (hands off once each download starts in `~/Downloads`, opens the next mod immediately, and applies **FOMOD** presets). Nexus Premium API keys enable one-click automatic queue downloads with live progress and **Cancel All**, plus an 18+ confirmation prompt for adult collections.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
 ### ⏹️ Stop a game
-A game froze or won't close? Right-click it → **Stop**. It ends the game and everything it started (launchers, the Wine processes in its prefix), asking nicely first and forcing it after a few seconds. Works for Steam games too. *New in v1.2.*
+A game froze or won't close? Right-click it → **Stop**. It ends the game and everything it started (launchers, the Wine processes in its prefix), asking nicely first and forcing it after a few seconds. Works for Steam games too.
+
+</td>
+<td valign="top">
+
+### 🖥️ COSMIC dark theme & window controls
+Layered dark surfaces, teal accents, pill navigation, hover action pills (`Mods`), and custom client-side minimize/maximize/close window controls with edge resizing.
 
 </td>
 </tr>
@@ -180,27 +194,35 @@ A game froze or won't close? Right-click it → **Stop**. It ends the game and e
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/install-prompt.png" alt="Prompt offering to install a setup .exe found in Downloads"></td>
-<td width="50%"><img src="docs/screenshots/properties.png" alt="Game properties: name, launch options, Proton version, winetricks"></td>
+<td width="50%"><img src="docs/screenshots/mods-library.png" alt="Moddable Games Library showing installed moddable games (Skyrim SE and Stardew Valley)"></td>
+<td width="50%"><img src="docs/screenshots/mods.png" alt="Spacious two-column Mods workspace for Skyrim SE with SKSE64 Mod Activation Center, Drag & Drop (.zip, .7z, .rar), Installed Mods list, Plugins & Load Order, and Collections"></td>
 </tr>
 <tr>
-<td align="center"><sub><b>An installer shows up in Downloads.</b> One click installs it into its own prefix.</sub></td>
-<td align="center"><sub><b>Properties.</b> Launch options, Proton version, winetricks, logs.</sub></td>
+<td align="center"><sub><b>Moddable Games Library.</b> Click-through grid showing only installed games with mod support.</sub></td>
+<td align="center"><sub><b>Mods Workspace.</b> One-click SKSE/SMAPI setup, Drag &amp; Drop (.zip/.7z/.rar), Installed Mods &amp; Plugins.</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/updates.png" alt="Updates tab: SimpleGamesLinux, Proton Experimental, Proton-CachyOS, GE-Proton"></td>
-<td><img src="docs/screenshots/settings.png" alt="Settings tab: default compatibility tool, scan options, folders"></td>
+<td><img src="docs/screenshots/collections.png" alt="Nexus Mods Collections manager showing Nexus Premium active status, FOMOD preset tags, progress bar, Pause Queue, and Cancel All"></td>
+<td><img src="docs/screenshots/install-prompt.png" alt="Prompt offering to install a setup .exe found in Downloads"></td>
 </tr>
 <tr>
-<td align="center"><sub><b>Updates.</b> The launcher itself, Proton Experimental, Proton-CachyOS, GE-Proton and system packages.</sub></td>
-<td align="center"><sub><b>Settings.</b> Default Proton, scanning and where files are kept.</sub></td>
+<td align="center"><sub><b>Collections (No Vortex Needed).</b> Free IDM-style browser queue or Nexus Premium auto-downloads + Cancel All.</sub></td>
+<td align="center"><sub><b>Installer prompt.</b> Detects new installers in Downloads and sets up an isolated prefix.</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/mods.png" alt="The Mods tab for Stardew Valley: SMAPI installed, a drop area for mods, the list of installed mods with on/off checkboxes"></td>
+<td><img src="docs/screenshots/properties.png" alt="Game properties: name, launch options, Proton version, winetricks, cover art"></td>
+<td><img src="docs/screenshots/updates.png" alt="Updates tab: SimpleGamesLinux v1.4.0, Proton Experimental, Proton-CachyOS, GE-Proton"></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Properties.</b> Launch options, Proton version, winetricks, saves, custom art, and logs.</sub></td>
+<td align="center"><sub><b>Updates.</b> Self-updates, Proton Experimental, Proton-CachyOS, GE-Proton, and system packages.</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/settings.png" alt="Settings tab: default compatibility tool, scan options, Nexus Mods API key"></td>
 <td><img src="docs/screenshots/stop-menu.png" alt="Right-click menu on a running game with Stop at the top"></td>
 </tr>
 <tr>
-<td align="center"><sub><b>Mods.</b> SMAPI in one click, drop mods in, turn them on and off.</sub></td>
+<td align="center"><sub><b>Settings.</b> Default Proton, scanning, Nexus API key, and folder locations.</sub></td>
 <td align="center"><sub><b>Stop.</b> Ends a running game and everything it started.</sub></td>
 </tr>
 </table>
