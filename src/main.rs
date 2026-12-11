@@ -4,6 +4,7 @@ mod app;
 mod art;
 mod deps;
 mod launch;
+mod log;
 mod model;
 mod mods;
 mod net;
@@ -47,6 +48,11 @@ fn main() -> eframe::Result<()> {
                 }
             }
         }
+    }
+
+    log::init(&paths::Paths::new().logs);
+    if let Some(uri) = &initial_nxm {
+        log::info(format!("Started with Nexus link {}", uri.split('?').next().unwrap_or(uri)));
     }
 
     let mut viewport = egui::ViewportBuilder::default()

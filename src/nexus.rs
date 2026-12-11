@@ -465,7 +465,477 @@ pub fn download_archive_cancellable(
         done += n as u64;
         progress(done, total);
     }
-    Ok(dest)
+    drop(file);
+    fix_archive_extension(&dest)
+}
+
+/// What an archive really is, from its first bytes.
+fn sniff_archive_ext(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        Some("zip")
+    } else if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        Some("7z")
+    } else if head.starts_with(b"Rar!\x1A\x07") {
+        Some("rar")
+    } else {
+        None
+    }
+}
+
+/// Download names can be wrong (a `.7z` saved under a fallback `.zip` name): renames the
+/// file to match its contents, and fails clearly when it isn't an archive at all.
+fn fix_archive_extension(path: &Path) -> Result<PathBuf, String> {
+    let mut head = [0u8; 512];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| format!("can't read the download: {e}"))?;
+    let head = &head[..n];
+    let Some(ext) = sniff_archive_ext(head) else {
+        let text = String::from_utf8_lossy(head);
+        let _ = std::fs::remove_file(path);
+        let hint = if n == 0 {
+            "the download was empty".to_string()
+        } else if text.trim_start().starts_with('<') || text.trim_start().starts_with('{') {
+            "Nexus sent back a web page/error instead of the file".to_string()
+        } else {
+            "the downloaded file isn't a .zip, .7z or .rar archive".to_string()
+        };
+        crate::log::warn(format!(
+            "{}: {hint}; it starts with: {}",
+            path.display(),
+            text.chars().take(160).collect::<String>().replace('\n', " ")
+        ));
+        return Err(format!("{hint} (see Log)."));
+    };
+    let current = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if current == ext {
+        return Ok(path.to_path_buf());
+    }
+    let fixed = path.with_extension(ext);
+    std::fs::rename(path, &fixed).map_err(|e| format!("can't rename the download: {e}"))?;
+    crate::log::info(format!(
+        "{} is really a .{ext} archive; renamed it.",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    Ok(fixed)
+}
+
+// ---------- mod requirements (dependencies) ----------
+
+/// What kind of thing a missing requirement is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepKind {
+    /// Another mod on Nexus for the same game: can be downloaded.
+    Nexus,
+    /// The game's mod loader (SMAPI / SKSE), which the Mods tab installs itself.
+    Loader,
+    /// Something hosted elsewhere (or on another game's Nexus page): link only.
+    External,
+    /// Taken down from Nexus Mods: nothing to download.
+    Removed,
+}
+
+/// A requirement that isn't installed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingDep {
+    pub kind: DepKind,
+    /// Set for `DepKind::Nexus`.
+    pub mod_id: Option<u64>,
+    pub name: String,
+    /// Where to get it (the Nexus files tab, or the external link).
+    pub url: String,
+    pub notes: String,
+    /// The mod that asked for it.
+    pub required_by: String,
+}
+
+/// Page with a mod's downloads, where a free account can click Manual / Mod Manager Download.
+pub fn mod_files_page(domain: &str, mod_id: u64) -> String {
+    format!("https://www.nexusmods.com/{domain}/mods/{mod_id}?tab=files")
+}
+
+/// Is this requirement the game's script extender / mod loader?
+pub fn is_loader_requirement(game: Moddable, name: &str) -> bool {
+    let n = name.to_lowercase();
+    match game {
+        Moddable::StardewValley => n.contains("smapi") || n.contains("stardew modding api"),
+        _ => n.contains("script extender") || n.contains("skse"),
+    }
+}
+
+fn graphql(body: serde_json::Value, api_key: &str) -> Result<serde_json::Value, String> {
+    let mut req = net::agent()
+        .post("https://api.nexusmods.com/v2/graphql")
+        .header("content-type", "application/json")
+        .header("Application-Name", "SimpleGamesLinux")
+        .header("Application-Version", env!("CARGO_PKG_VERSION"));
+    if !api_key.trim().is_empty() {
+        req = req.header("apikey", api_key.trim());
+    }
+    let val: serde_json::Value = req
+        .send_json(body)
+        .map_err(|e| format!("Nexus lookup failed: {e}"))?
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("Bad Nexus response: {e}"))?;
+    if let Some(msg) = val["errors"][0]["message"].as_str() {
+        return Err(format!("Nexus Mods: {msg}"));
+    }
+    Ok(val)
+}
+
+/// One mod's own requirements as Nexus lists them.
+#[derive(Clone, Debug)]
+struct RawReq {
+    mod_id: Option<u64>,
+    name: String,
+    url: String,
+    notes: String,
+    external: bool,
+    same_game: bool,
+}
+
+/// Looks up (mod name, requirements) for up to 50 mods of one game.
+fn fetch_requirements_batch(
+    domain: &str,
+    mod_ids: &[u64],
+    api_key: &str,
+) -> Result<Vec<(u64, String, Vec<RawReq>)>, String> {
+    let query = r#"
+query ModRequirements($ids: [CompositeDomainWithIdInput!]!) {
+  legacyModsByDomain(ids: $ids) {
+    nodes {
+      modId
+      name
+      gameId
+      modRequirements {
+        nexusRequirements {
+          nodes { modId modName gameId url notes externalRequirement }
+        }
+      }
+    }
+  }
+}"#;
+    let ids: Vec<serde_json::Value> = mod_ids
+        .iter()
+        .map(|id| serde_json::json!({ "gameDomain": domain, "modId": id }))
+        .collect();
+    let val = graphql(
+        serde_json::json!({ "query": query, "variables": { "ids": ids } }),
+        api_key,
+    )?;
+    Ok(parse_requirements(&val))
+}
+
+fn parse_requirements(val: &serde_json::Value) -> Vec<(u64, String, Vec<RawReq>)> {
+    let Some(nodes) = val["data"]["legacyModsByDomain"]["nodes"].as_array() else {
+        return Vec::new();
+    };
+    let id_of = |v: &serde_json::Value| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    };
+    nodes
+        .iter()
+        .filter_map(|n| {
+            let mod_id = id_of(&n["modId"])?;
+            let name = n["name"].as_str().unwrap_or("").to_string();
+            let game_id = id_of(&n["gameId"]);
+            let reqs = n["modRequirements"]["nexusRequirements"]["nodes"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|r| RawReq {
+                            mod_id: id_of(&r["modId"]).filter(|id| *id > 0),
+                            name: r["modName"].as_str().unwrap_or("").trim().to_string(),
+                            url: r["url"].as_str().unwrap_or("").trim().to_string(),
+                            notes: r["notes"].as_str().unwrap_or("").trim().to_string(),
+                            external: r["externalRequirement"].as_bool().unwrap_or(false),
+                            same_game: game_id.is_none() || id_of(&r["gameId"]) == game_id,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((mod_id, name, reqs))
+        })
+        .collect()
+}
+
+/// Finds every requirement of `roots` (and, when `recurse`, of those requirements) that
+/// isn't in `installed`. Works without an API key; one is sent when there is one.
+pub fn find_missing_requirements(
+    domain: &str,
+    game: Moddable,
+    roots: &[u64],
+    installed: &std::collections::HashSet<u64>,
+    api_key: &str,
+    recurse: bool,
+) -> Result<Vec<MissingDep>, String> {
+    let mut missing: Vec<MissingDep> = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = roots.iter().copied().collect();
+    let mut seen_external: std::collections::HashSet<String> = Default::default();
+    let mut queue: Vec<u64> = roots.to_vec();
+    // Requirement chains are short; the depth cap just guards against a bad API answer.
+    for _depth in 0..8 {
+        if queue.is_empty() {
+            break;
+        }
+        let batch: Vec<u64> = std::mem::take(&mut queue);
+        let mut next = Vec::new();
+        for chunk in batch.chunks(50) {
+            for (_, parent_name, reqs) in fetch_requirements_batch(domain, chunk, api_key)? {
+                for r in reqs {
+                    let shown_name = if r.name.is_empty() {
+                        r.mod_id.map(|id| format!("mod #{id}")).unwrap_or_else(|| "Unnamed requirement".into())
+                    } else {
+                        r.name.clone()
+                    };
+                    if is_loader_requirement(game, &r.name) {
+                        if !missing.iter().any(|m| m.kind == DepKind::Loader) {
+                            missing.push(MissingDep {
+                                kind: DepKind::Loader,
+                                mod_id: r.mod_id,
+                                name: shown_name,
+                                url: r.mod_id.map(|id| mod_files_page(domain, id)).unwrap_or_default(),
+                                notes: r.notes,
+                                required_by: parent_name.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    match r.mod_id {
+                        Some(id) if !r.external && r.same_game && is_removed_name(&r.name) => {
+                            if installed.contains(&id) || !seen.insert(id) {
+                                continue;
+                            }
+                            missing.push(MissingDep {
+                                kind: DepKind::Removed,
+                                mod_id: Some(id),
+                                name: shown_name,
+                                url: String::new(),
+                                notes: "Removed from Nexus Mods, so it can't be downloaded. The mod that needs it may still work without it; check its page for a replacement.".into(),
+                                required_by: parent_name.clone(),
+                            });
+                        }
+                        Some(id) if !r.external && r.same_game => {
+                            if installed.contains(&id) || !seen.insert(id) {
+                                continue;
+                            }
+                            missing.push(MissingDep {
+                                kind: DepKind::Nexus,
+                                mod_id: Some(id),
+                                name: shown_name,
+                                url: mod_files_page(domain, id),
+                                notes: r.notes,
+                                required_by: parent_name.clone(),
+                            });
+                            next.push(id);
+                        }
+                        _ => {
+                            let key = if r.url.is_empty() { shown_name.to_lowercase() } else { r.url.clone() };
+                            if !seen_external.insert(key) {
+                                continue;
+                            }
+                            missing.push(MissingDep {
+                                kind: DepKind::External,
+                                mod_id: None,
+                                name: shown_name,
+                                url: r.url,
+                                notes: r.notes,
+                                required_by: parent_name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if recurse {
+            queue = next;
+        }
+    }
+    Ok(missing)
+}
+
+/// Nexus renames mods it took down to "<name> - DELETED".
+fn is_removed_name(name: &str) -> bool {
+    let n = name.trim().to_uppercase();
+    n.ends_with("- DELETED") || n.ends_with("(DELETED)") || n == "DELETED"
+}
+
+/// Picks the file to download for a requirement: the primary MAIN file, else the newest
+/// MAIN file, else the newest file that isn't archived/old. Returns (file id, file name).
+pub fn pick_main_file(domain: &str, mod_id: u64, api_key: &str) -> Result<(u64, String), String> {
+    let query = r#"
+query ModGame($ids: [CompositeDomainWithIdInput!]!) {
+  legacyModsByDomain(ids: $ids) { nodes { gameId } }
+}"#;
+    let val = graphql(
+        serde_json::json!({
+            "query": query,
+            "variables": { "ids": [{ "gameDomain": domain, "modId": mod_id }] }
+        }),
+        api_key,
+    )?;
+    let game_id = val["data"]["legacyModsByDomain"]["nodes"][0]["gameId"]
+        .as_u64()
+        .ok_or_else(|| format!("Nexus mod #{mod_id} wasn't found."))?;
+    let files_query = r#"
+query Files($modId: ID!, $gameId: ID!) {
+  modFiles(modId: $modId, gameId: $gameId) { fileId name category primary }
+}"#;
+    let val = graphql(
+        serde_json::json!({
+            "query": files_query,
+            "variables": { "modId": mod_id.to_string(), "gameId": game_id.to_string() }
+        }),
+        api_key,
+    )?;
+    pick_file_from(&val["data"]["modFiles"])
+        .ok_or_else(|| format!("Nexus mod #{mod_id} has no files to download (it may have been removed from Nexus Mods)."))
+}
+
+fn pick_file_from(files: &serde_json::Value) -> Option<(u64, String)> {
+    let files: Vec<(u64, String, String, bool)> = files
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            Some((
+                f["fileId"].as_u64()?,
+                f["name"].as_str().unwrap_or("").to_string(),
+                f["category"].as_str().unwrap_or("").to_uppercase(),
+                f["primary"].as_u64().unwrap_or(0) > 0 || f["primary"].as_bool() == Some(true),
+            ))
+        })
+        .collect();
+    let newest = |pred: &dyn Fn(&(u64, String, String, bool)) -> bool| {
+        files.iter().filter(|f| pred(f)).max_by_key(|f| f.0).cloned()
+    };
+    newest(&|f| f.2 == "MAIN" && f.3)
+        .or_else(|| newest(&|f| f.2 == "MAIN"))
+        .or_else(|| newest(&|f| !matches!(f.2.as_str(), "ARCHIVED" | "OLD_VERSION" | "DELETED" | "REMOVED")))
+        .map(|f| (f.0, f.1))
+}
+
+/// A mod's files: (file id, name, category, version).
+fn fetch_mod_files(domain: &str, mod_id: u64, api_key: &str) -> Result<Vec<(u64, String, String, String)>, String> {
+    let val = graphql(
+        serde_json::json!({
+            "query": "query ModGame($ids: [CompositeDomainWithIdInput!]!) { legacyModsByDomain(ids: $ids) { nodes { gameId } } }",
+            "variables": { "ids": [{ "gameDomain": domain, "modId": mod_id }] }
+        }),
+        api_key,
+    )?;
+    let game_id = val["data"]["legacyModsByDomain"]["nodes"][0]["gameId"]
+        .as_u64()
+        .ok_or_else(|| format!("Nexus mod #{mod_id} wasn't found."))?;
+    let val = graphql(
+        serde_json::json!({
+            "query": "query Files($modId: ID!, $gameId: ID!) { modFiles(modId: $modId, gameId: $gameId) { fileId name category version } }",
+            "variables": { "modId": mod_id.to_string(), "gameId": game_id.to_string() }
+        }),
+        api_key,
+    )?;
+    Ok(val["data"]["modFiles"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| {
+                    Some((
+                        f["fileId"].as_u64()?,
+                        f["name"].as_str().unwrap_or("").to_string(),
+                        f["category"].as_str().unwrap_or("").to_uppercase(),
+                        f["version"].as_str().unwrap_or("").trim().to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Picks a MAIN file of a mod by its version (e.g. SKSE "2.3.1"), preferring a file whose
+/// name says GOG for GOG games and one that doesn't otherwise. Returns (file id, name).
+pub fn pick_file_by_version(
+    domain: &str,
+    mod_id: u64,
+    version: &str,
+    gog: bool,
+    api_key: &str,
+) -> Result<(u64, String), String> {
+    let files = fetch_mod_files(domain, mod_id, api_key)?;
+    let same_version = |f: &&(u64, String, String, String)| {
+        f.2 == "MAIN" && f.3.trim_start_matches(['v', 'V']) == version
+    };
+    let gog_name = |f: &&(u64, String, String, String)| f.1.to_lowercase().contains("gog");
+    files
+        .iter()
+        .filter(same_version)
+        .find(|f| gog_name(f) == gog)
+        .or_else(|| files.iter().find(same_version))
+        .map(|f| (f.0, f.1.clone()))
+        .ok_or_else(|| format!("Nexus mod #{mod_id} has no main file for version {version}."))
+}
+
+/// Picks the newest current (not archived/old) file whose name mentions `needle`,
+/// e.g. Address Library's "All in One (1.7.104.0)". Returns (file id, name).
+pub fn pick_file_named(domain: &str, mod_id: u64, needle: &str, api_key: &str) -> Result<(u64, String), String> {
+    let files = fetch_mod_files(domain, mod_id, api_key)?;
+    let needle = needle.to_lowercase();
+    files
+        .iter()
+        .filter(|f| !matches!(f.2.as_str(), "ARCHIVED" | "OLD_VERSION" | "DELETED" | "REMOVED"))
+        .filter(|f| f.1.to_lowercase().contains(&needle))
+        .max_by_key(|f| (f.2 == "MAIN", f.0))
+        .map(|f| (f.0, f.1.clone()))
+        .ok_or_else(|| format!("Nexus mod #{mod_id} has no file for {needle} yet."))
+}
+
+/// Address Library for SKSE Plugins on Nexus (Skyrim SE/AE).
+pub const ADDRESS_LIBRARY_MOD: u64 = 32444;
+
+/// Downloads (Premium API key) and installs one Nexus requirement.
+pub fn download_and_install_requirement(
+    domain: &str,
+    mod_id: u64,
+    target: &mods::ModTarget,
+    dl_dir: &Path,
+    api_key: &str,
+) -> Result<Vec<String>, String> {
+    let (file_id, file_name) = pick_main_file(domain, mod_id, api_key)?;
+    crate::log::info(format!("  mod #{mod_id}: downloading file '{file_name}' (#{file_id})"));
+    let url = resolve_download_url(domain, mod_id, file_id, None, api_key)?;
+    let archive = download_archive(&url, dl_dir, &format!("nexus-{mod_id}-{file_id}.zip"), |_, _| {})?;
+    let out = mods::add_for_target(&archive, target);
+    let _ = std::fs::remove_file(&archive);
+    if let Ok(ref names) = out {
+        mods::record_installed_nexus_id_for(target, mod_id, names);
+    }
+    out
+}
+
+/// Reads the Nexus mod ID from a Nexus archive name like
+/// `SkyUI-12604-5-2SE-1573000000.7z` (name-modid-version-timestamp).
+pub fn mod_id_from_archive_name(file_name: &str) -> Option<u64> {
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
+    let segs: Vec<&str> = stem.split('-').collect();
+    if segs.len() < 3 {
+        return None;
+    }
+    let last = segs.last()?.trim();
+    // The upload timestamp: 10 digits (Unix seconds).
+    if last.len() < 9 || !last.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    segs[1..segs.len() - 1]
+        .iter()
+        .find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|id| *id > 0)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1257,5 +1727,82 @@ mod tests {
         );
         // Verify ureq's http::Uri accepts it without `invalid uri character`.
         let _ = crate::net::download_agent().get(&sanitized);
+    }
+
+    #[test]
+    fn parses_requirements_and_picks_files() {
+        let val = serde_json::json!({"data":{"legacyModsByDomain":{"nodes":[{
+            "modId": 12604, "name": "SkyUI", "gameId": 1704,
+            "modRequirements": {"nexusRequirements": {"nodes": [
+                {"modId":"30379","modName":"Skyrim Script Extender (SKSE64)","gameId":"1704","url":"","notes":"","externalRequirement":false},
+                {"modId":"32444","modName":"Address Library","gameId":"1704","url":"","notes":"","externalRequirement":false},
+                {"modId":"0","modName":"Some Tool","gameId":"1704","url":"https://example.com/tool","notes":"get v2","externalRequirement":true}
+            ]}}
+        }]}}});
+        let parsed = parse_requirements(&val);
+        assert_eq!(parsed.len(), 1);
+        let (id, name, reqs) = &parsed[0];
+        assert_eq!((*id, name.as_str(), reqs.len()), (12604, "SkyUI", 3));
+        assert_eq!(reqs[1].mod_id, Some(32444));
+        assert!(reqs[1].same_game && !reqs[1].external);
+        assert_eq!(reqs[2].mod_id, None);
+        assert!(reqs[2].external);
+        assert!(is_loader_requirement(Moddable::SkyrimSE, &reqs[0].name));
+        assert!(!is_loader_requirement(Moddable::SkyrimSE, &reqs[1].name));
+        assert!(is_loader_requirement(Moddable::StardewValley, "SMAPI - Stardew Modding API"));
+        assert!(is_removed_name("Sexica The Companion - DELETED"));
+        assert!(!is_removed_name("Deleted Scenes Restored"));
+        assert_eq!(sniff_archive_ext(b"7z\xBC\xAF\x27\x1C\x00\x04"), Some("7z"));
+        assert_eq!(sniff_archive_ext(b"PK\x03\x04rest"), Some("zip"));
+        assert_eq!(sniff_archive_ext(b"Rar!\x1A\x07\x01\x00"), Some("rar"));
+        assert_eq!(sniff_archive_ext(b"<!DOCTYPE html>"), None);
+
+        let files = serde_json::json!([
+            {"fileId": 10, "name": "Old", "category": "OLD_VERSION", "primary": 0},
+            {"fileId": 20, "name": "Main A", "category": "MAIN", "primary": 0},
+            {"fileId": 15, "name": "Main P", "category": "MAIN", "primary": 1},
+            {"fileId": 30, "name": "Optional", "category": "OPTIONAL", "primary": 0}
+        ]);
+        assert_eq!(pick_file_from(&files), Some((15, "Main P".into())));
+        let no_primary = serde_json::json!([
+            {"fileId": 20, "name": "Main A", "category": "MAIN", "primary": 0},
+            {"fileId": 25, "name": "Main B", "category": "MAIN", "primary": 0}
+        ]);
+        assert_eq!(pick_file_from(&no_primary), Some((25, "Main B".into())));
+        let only_misc = serde_json::json!([
+            {"fileId": 5, "name": "Arch", "category": "ARCHIVED", "primary": 0},
+            {"fileId": 6, "name": "Misc", "category": "MISCELLANEOUS", "primary": 0}
+        ]);
+        assert_eq!(pick_file_from(&only_misc), Some((6, "Misc".into())));
+    }
+
+    #[test]
+    fn reads_mod_id_from_nexus_archive_names() {
+        assert_eq!(mod_id_from_archive_name("SkyUI_5_2_SE-12604-5-2SE-1573000000.7z"), Some(12604));
+        assert_eq!(mod_id_from_archive_name("Content Patcher 2.0.0-1915-2-0-0-1700000000.zip"), Some(1915));
+        assert_eq!(mod_id_from_archive_name("MyMod.zip"), None);
+        assert_eq!(mod_id_from_archive_name("Mod-v2-final.zip"), None);
+    }
+
+    /// Talks to Nexus Mods: `cargo test -- --ignored live_requirements`.
+    #[test]
+    #[ignore]
+    fn live_requirements_lookup() {
+        let none = std::collections::HashSet::new();
+        let deps = find_missing_requirements("skyrimspecialedition", Moddable::SkyrimSE, &[12604], &none, "", true)
+            .expect("lookup");
+        eprintln!("{deps:#?}");
+        assert!(deps.iter().any(|d| d.kind == DepKind::Loader));
+        let deps = find_missing_requirements("stardewvalley", Moddable::StardewValley, &[1915], &none, "", true)
+            .expect("lookup");
+        eprintln!("{deps:#?}");
+        assert!(deps.iter().any(|d| d.kind == DepKind::Loader));
+        let (fid, name) = pick_main_file("skyrimspecialedition", 32444, "").expect("files");
+        eprintln!("Address Library main file: {fid} {name}");
+        let (fid, name) = pick_file_by_version("skyrimspecialedition", 30379, "2.3.1", false, "").expect("skse");
+        eprintln!("SKSE 2.3.1 Steam file: {fid} {name}");
+        let (fid, name) = pick_file_named("skyrimspecialedition", ADDRESS_LIBRARY_MOD, "1.7.104", "").expect("addrlib");
+        eprintln!("Address Library for 1.7.104: {fid} {name}");
+        assert!(!name.to_lowercase().contains("gog"));
     }
 }

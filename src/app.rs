@@ -3,10 +3,12 @@
 use crate::art;
 use crate::deps;
 use crate::launch::{self, LaunchEnv};
+use crate::log;
 use crate::model::*;
 use crate::mods::{self, LoaderRelease, ModInfo, ModTarget, Moddable, Platform, SkyrimPlugin};
 use crate::nexus::{
-    self, CollectionFetchError, CollectionSource, CollectionSpec, NexusUser, NxmLink,
+    self, CollectionFetchError, CollectionSource, CollectionSpec, DepKind, MissingDep, NexusUser,
+    NxmLink,
 };
 use crate::paths::Paths;
 use crate::procs;
@@ -77,7 +79,34 @@ enum Msg {
     NxmReceived(String),
     NxmInstalled {
         game_id: String,
+        mod_id: u64,
         label: String,
+        result: Result<Vec<String>, String>,
+    },
+    /// Requirements of some mods that aren't installed. `auto` checks (after an
+    /// install) stay quiet when nothing is missing.
+    DepsChecked {
+        game_id: String,
+        label: String,
+        auto: bool,
+        result: Result<Vec<MissingDep>, String>,
+    },
+    /// Requirements downloaded with a Premium key, each with how it went.
+    DepsInstalled {
+        game_id: String,
+        label: String,
+        results: Vec<(MissingDep, Result<Vec<String>, String>)>,
+    },
+    /// The animation generator closed; `generated` if it rewrote the behavior files.
+    BehaviorsDone {
+        game_id: String,
+        tool: &'static str,
+        generated: bool,
+    },
+    /// A requirement the user downloaded by hand into ~/Downloads was installed.
+    DepFromDownloads {
+        game_id: String,
+        mod_id: u64,
         result: Result<Vec<String>, String>,
     },
     NexusValidated(Result<NexusUser, String>),
@@ -92,6 +121,10 @@ enum Msg {
         generation: u64,
         idx: usize,
         result: Result<Vec<String>, String>,
+    },
+    ModsWiped {
+        game_id: String,
+        result: Result<usize, String>,
     },
 }
 
@@ -199,6 +232,23 @@ struct CollectionState {
     last_scan: Instant,
 }
 
+/// Missing requirements, listed for the user to get (free account) or what's left after
+/// Premium downloaded the rest.
+struct DepsPrompt {
+    game_id: String,
+    target: ModTarget,
+    /// What was installed/checked, e.g. "SkyUI".
+    label: String,
+    deps: Vec<MissingDep>,
+    /// Nexus mod IDs installed since the list was made.
+    done: HashSet<u64>,
+    /// Being installed from ~/Downloads right now.
+    installing: HashSet<u64>,
+    /// Nexus mod IDs whose page was opened from this list.
+    opened: HashSet<u64>,
+    last_scan: Instant,
+}
+
 /// The Mods tab, showing one game's mods.
 struct ModsDialog {
     id: String,
@@ -213,6 +263,30 @@ struct ModsDialog {
     confirm_remove: Option<PathBuf>,
     mod_search: String,
     subtab: ModSubTab,
+    /// Skyrim only: what SKSE said at the last game start, Address Library coverage,
+    /// and the animation generator's state.
+    skse_report: Option<mods::SkseReport>,
+    addrlib_ok: Option<bool>,
+    behaviors: Option<mods::BehaviorState>,
+    /// Turned-on mods with 32-bit (Skyrim LE) animation files: (folder, name, count).
+    le_animation_mods: Vec<(PathBuf, String, usize)>,
+    /// Active staged mods owning each failing SKSE plugin DLL (lowercase file -> mods).
+    skse_plugin_owners: HashMap<String, Vec<ModInfo>>,
+    show_all_plugin_issues: bool,
+}
+
+/// Pre-launch warning when Skyrim still has incompatible SKSE DLLs from the last start.
+struct SkseLaunchPrompt {
+    game_id: String,
+    target: ModTarget,
+    issues: Vec<(mods::SksePluginIssue, Vec<ModInfo>)>,
+}
+
+struct WipeModsPrompt {
+    game_id: String,
+    game_name: String,
+    target: ModTarget,
+    count: usize,
 }
 
 /// Mod loader (SMAPI / SKSE) latest releases and download progress.
@@ -332,6 +406,21 @@ pub struct App {
     collection: Option<CollectionState>,
     adult_confirmed_18: bool,
     adult_prompt: Option<AdultPromptAction>,
+    /// Games whose mod requirements are being looked up / downloaded right now.
+    deps_checking: HashSet<String>,
+    deps_downloading: HashSet<String>,
+    deps_prompt: Option<DepsPrompt>,
+    /// Games whose animation generator (Nemesis/Pandora/FNIS) is open right now.
+    behaviors_running: HashSet<String>,
+    skse_launch_prompt: Option<SkseLaunchPrompt>,
+    wipe_mods_prompt: Option<WipeModsPrompt>,
+    wiping_mods: bool,
+    /// The Log console (hidden until opened from the status bar or F12).
+    console_open: bool,
+    console_filter: String,
+    console_errors_only: bool,
+    /// Errors already seen, so the Log button only flags new ones.
+    console_seen_errors: u64,
 }
 
 impl App {
@@ -420,6 +509,17 @@ impl App {
             collection: None,
             adult_confirmed_18: false,
             adult_prompt: None,
+            deps_checking: HashSet::new(),
+            deps_downloading: HashSet::new(),
+            deps_prompt: None,
+            behaviors_running: HashSet::new(),
+            skse_launch_prompt: None,
+            wipe_mods_prompt: None,
+            wiping_mods: false,
+            console_open: false,
+            console_filter: String::new(),
+            console_errors_only: false,
+            console_seen_errors: 0,
         };
         {
             let tx = app.tx.clone();
@@ -471,6 +571,12 @@ impl App {
     // ---------- helpers ----------
 
     fn set_status(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        if error {
+            log::error(&text);
+        } else {
+            log::info(&text);
+        }
         self.status = Some((text.into(), error, Instant::now()));
     }
 
@@ -765,6 +871,49 @@ impl App {
             );
             return;
         }
+        if let Some(target) = self.mod_target(id)
+            && target.game.is_skyrim()
+            && !game.mods_off
+            && target.loader_version().is_some()
+            && let Some(report) = mods::read_skse_report(&target)
+            && !report.issues.is_empty()
+        {
+            let issues = report
+                .issues
+                .into_iter()
+                .map(|issue| {
+                    let owners = mods::mods_owning_skse_plugin(&target, &issue.file);
+                    (issue, owners)
+                })
+                .collect();
+            self.skse_launch_prompt = Some(SkseLaunchPrompt {
+                game_id: id.to_string(),
+                target,
+                issues,
+            });
+            return;
+        }
+        self.play_confirmed(id);
+    }
+
+    fn play_confirmed(&mut self, id: &str) {
+        let Some(game) = self.lib.get(id).cloned() else {
+            return;
+        };
+        if self.running.contains_key(id) {
+            self.set_status(format!("{} is already running.", game.name), false);
+            return;
+        }
+        if game.is_missing() {
+            self.set_status(
+                format!(
+                    "{}'s files are gone. Remove it, or fix its location in Properties.",
+                    game.name
+                ),
+                true,
+            );
+            return;
+        }
         let args = launch::split_args(&game.args);
         // With SMAPI installed, start it instead of the game (it starts the game).
         let target = self.mod_target(id);
@@ -848,6 +997,9 @@ impl App {
 
     fn on_exited(&mut self, id: String, secs: u64, code: Option<i32>) {
         self.running.remove(&id);
+        if self.mods.as_ref().is_some_and(|d| d.id == id) {
+            self.refresh_skyrim_health();
+        }
         self.pgids.remove(&id);
         let stopped = self.stopping.remove(&id);
         let Some(g) = self.lib.get_mut(&id) else {
@@ -1320,6 +1472,35 @@ impl App {
                 }
                 Msg::PickedMods(paths) => self.add_mods(paths),
                 Msg::ModsAdded(results) => {
+                    let mut nexus_pairs: Vec<(u64, Vec<String>)> = Vec::new();
+                    for (file, r) in &results {
+                        match r {
+                            Ok(names) => {
+                                log::info(format!("Added {} from {file}", names.join(", ")));
+                                if let Some(id) = nexus::mod_id_from_archive_name(file) {
+                                    nexus_pairs.push((id, names.clone()));
+                                }
+                            }
+                            Err(e) => log::error(format!("{file}: {e}")),
+                        }
+                    }
+                    if !nexus_pairs.is_empty()
+                        && let Some(d) = &self.mods
+                    {
+                        let (gid, target) = (d.id.clone(), d.target.clone());
+                        let mut nexus_ids = Vec::with_capacity(nexus_pairs.len());
+                        for (id, names) in &nexus_pairs {
+                            mods::record_installed_nexus_id_for(&target, *id, names);
+                            self.mark_dep_done(&gid, *id);
+                            nexus_ids.push(*id);
+                        }
+                        let label = if nexus_ids.len() == 1 {
+                            format!("mod #{}", nexus_ids[0])
+                        } else {
+                            format!("{} mods", nexus_ids.len())
+                        };
+                        self.check_requirements(&gid, target, nexus_ids, label, true);
+                    }
                     if let Some(d) = &mut self.mods {
                         d.adding = false;
                         d.results = results
@@ -1332,22 +1513,104 @@ impl App {
                     }
                     self.refresh_mods();
                 }
+                Msg::ModsWiped { game_id, result } => {
+                    self.wiping_mods = false;
+                    match result {
+                        Ok(n) => {
+                            if let Some(d) = &mut self.mods
+                                && d.id == game_id
+                            {
+                                d.results.clear();
+                            }
+                            if let Some(col) = &mut self.collection
+                                && col.game_id == game_id
+                            {
+                                for st in &mut col.statuses {
+                                    if *st == ColModStatus::Installed {
+                                        *st = ColModStatus::Pending;
+                                    }
+                                }
+                                col.opened_in_browser.clear();
+                            }
+                            if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
+                                self.refresh_mods();
+                            }
+                            self.set_status(
+                                format!("Wiped {n} mod(s). Ready to start from scratch."),
+                                false,
+                            );
+                        }
+                        Err(e) => self.set_status(format!("Couldn't wipe mods: {e}"), true),
+                    }
+                }
                 Msg::NxmReceived(uri) => self.handle_nxm_uri(&uri),
                 Msg::NxmInstalled {
                     game_id,
+                    mod_id,
                     label,
                     result,
                 } => {
                     match result {
                         Ok(names) => {
-                            self.set_status(
-                                format!("Installed {} from Nexus.", names.join(", ")),
-                                false,
-                            );
+                            let shown = names.join(", ");
+                            self.set_status(format!("Installed {shown} from Nexus."), false);
+                            if let Some(target) = self.mod_target(&game_id) {
+                                mods::record_installed_nexus_id_for(&target, mod_id, &names);
+                                self.mark_dep_done(&game_id, mod_id);
+                                self.check_requirements(&game_id, target, vec![mod_id], shown, true);
+                            }
                         }
                         Err(e) => {
                             self.set_status(format!("Nexus mod {label} failed: {e}"), true);
                         }
+                    }
+                    if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
+                        self.refresh_mods();
+                    }
+                }
+                Msg::DepsChecked {
+                    game_id,
+                    label,
+                    auto,
+                    result,
+                } => self.on_deps_checked(game_id, label, auto, result),
+                Msg::DepsInstalled {
+                    game_id,
+                    label,
+                    results,
+                } => self.on_deps_installed(game_id, label, results),
+                Msg::BehaviorsDone {
+                    game_id,
+                    tool,
+                    generated,
+                } => {
+                    self.behaviors_running.remove(&game_id);
+                    if generated {
+                        self.set_status(format!("{tool} generated your animations. Start the game to check them."), false);
+                    } else {
+                        self.set_status(
+                            format!("{tool} closed without generating animations (the files didn't change). Open it again and run it to the end. Its output is in logs/behavior-generator.log."),
+                            true,
+                        );
+                    }
+                    if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
+                        self.refresh_skyrim_health();
+                    }
+                }
+                Msg::DepFromDownloads {
+                    game_id,
+                    mod_id,
+                    result,
+                } => {
+                    if let Some(p) = &mut self.deps_prompt {
+                        p.installing.remove(&mod_id);
+                    }
+                    match result {
+                        Ok(names) => {
+                            self.set_status(format!("Installed requirement {}.", names.join(", ")), false);
+                            self.mark_dep_done(&game_id, mod_id);
+                        }
+                        Err(e) => self.set_status(format!("Requirement mod #{mod_id} failed: {e}"), true),
                     }
                     if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
                         self.refresh_mods();
@@ -1661,14 +1924,49 @@ impl App {
             {
                 self.restart();
             }
-            if let Some((text, error, at)) = &self.status {
-                let faded = at.elapsed() > Duration::from_secs(20);
-                let color = match (error, faded) {
-                    (true, false) => ERROR,
-                    (_, true) => theme::TEXT_MUTED,
-                    _ => theme::TEXT_PRIMARY,
+            if !self.deps_checking.is_empty() {
+                ui.spinner();
+                ui.label(RichText::new("Checking mod requirements…").color(theme::TEXT_MUTED));
+                ui.separator();
+            }
+            if !self.deps_downloading.is_empty() {
+                ui.spinner();
+                ui.label("Downloading mod requirements");
+                ui.separator();
+            }
+            // Log console toggle, kept at the far right.
+            let new_errors = log::counts().1.saturating_sub(self.console_seen_errors);
+            let mut toggle = false;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if self.console_open {
+                    RichText::new("▾ Log").color(ACCENT)
+                } else if new_errors > 0 {
+                    RichText::new(format!("▸ Log ⚠ {new_errors}")).color(ERROR)
+                } else {
+                    RichText::new("▸ Log").color(theme::TEXT_MUTED)
                 };
-                ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+                if ui
+                    .add(egui::Button::new(label).frame(false))
+                    .on_hover_text("Show or hide the launcher log (F12)")
+                    .clicked()
+                {
+                    toggle = true;
+                }
+                ui.separator();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some((text, error, at)) = &self.status {
+                        let faded = at.elapsed() > Duration::from_secs(20);
+                        let color = match (error, faded) {
+                            (true, false) => ERROR,
+                            (_, true) => theme::TEXT_MUTED,
+                            _ => theme::TEXT_PRIMARY,
+                        };
+                        ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+                    }
+                });
+            });
+            if toggle {
+                self.toggle_console();
             }
         });
     }
@@ -2447,6 +2745,13 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.wipe_mods_prompt.is_some() {
+            self.wipe_mods_dialog(ctx);
+        } else if self.skse_launch_prompt.is_some() {
+            self.skse_launch_dialog(ctx);
+        } else if self.deps_prompt.is_some() {
+            self.deps_dialog(ctx);
+        }
         if self.adult_prompt.is_some() {
             self.adult_confirm_dialog(ctx);
         } else if self.add.is_some() {
@@ -2462,6 +2767,217 @@ impl App {
             // Wait until installers finish (any installer, not just ours) before asking
             // about anything new, so a prompt never pops up over a setup window.
             self.download_prompt(ctx);
+        }
+    }
+
+    fn skse_launch_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.skse_launch_prompt.as_ref() else {
+            return;
+        };
+        let game_id = p.game_id.clone();
+        let target = p.target.clone();
+        let game_ver = target
+            .game_version()
+            .as_deref()
+            .map(|v| v.trim_end_matches(".0").to_string())
+            .unwrap_or_else(|| "this version".into());
+        let has_owners = p.issues.iter().any(|(_, owners)| !owners.is_empty());
+
+        #[derive(Clone, Copy)]
+        enum Choice {
+            DisableDllsAndPlay,
+            TurnOffModsAndPlay,
+            PlayAnyway,
+            Cancel,
+        }
+        let mut choice: Option<Choice> = None;
+
+        egui::Modal::new(egui::Id::unique("skse-launch-prompt")).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.label(
+                RichText::new("Incompatible SKSE plugins detected")
+                    .size(18.0)
+                    .strong()
+                    .color(theme::WARN),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} SKSE plugin DLL(s) failed to load at the last start on Skyrim {game_ver} and are still active in Data/SKSE/Plugins/. Launching now will trigger the SKSE Plugin Loader error popup.",
+                    p.issues.len()
+                ))
+                .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .id_salt("skse_launch_prompt_scroll")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for (issue, owners) in &p.issues {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("• {}", issue.file)).strong());
+                            if !owners.is_empty() {
+                                let names: Vec<&str> =
+                                    owners.iter().map(|m| m.name.as_str()).collect();
+                                ui.label(
+                                    RichText::new(format!("({})", names.join(", ")))
+                                        .small()
+                                        .color(ACCENT),
+                                );
+                            }
+                            ui.label(RichText::new(&issue.reason).small().color(theme::TEXT_MUTED));
+                        });
+                    }
+                });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(theme::primary_button("Disable broken DLLs & Play"))
+                    .on_hover_text("Renames those .dll files to .dll.disabled so SKSE skips them, keeping the rest of each mod intact")
+                    .clicked()
+                {
+                    choice = Some(Choice::DisableDllsAndPlay);
+                }
+                if has_owners
+                    && ui
+                        .button("Turn off incompatible mods & Play")
+                        .on_hover_text("Turns off each mod owning a broken DLL (and disables any remaining orphan DLLs)")
+                        .clicked()
+                {
+                    choice = Some(Choice::TurnOffModsAndPlay);
+                }
+                if ui.button("Play anyway").clicked() {
+                    choice = Some(Choice::PlayAnyway);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+            });
+        });
+
+        let Some(choice) = choice else {
+            return;
+        };
+        let prompt = self.skse_launch_prompt.take().unwrap();
+        match choice {
+            Choice::Cancel => {}
+            Choice::PlayAnyway => self.play_confirmed(&game_id),
+            Choice::DisableDllsAndPlay => {
+                let mut disabled = 0usize;
+                for (issue, _) in &prompt.issues {
+                    if let Err(e) = mods::disable_skse_plugin_dll(&prompt.target, &issue.file) {
+                        self.set_status(e, true);
+                        self.refresh_mods();
+                        return;
+                    }
+                    disabled += 1;
+                }
+                self.refresh_mods();
+                self.set_status(
+                    format!("Disabled {disabled} incompatible SKSE DLL(s); launching…"),
+                    false,
+                );
+                self.play_confirmed(&game_id);
+            }
+            Choice::TurnOffModsAndPlay => {
+                let mut turned_off: HashSet<PathBuf> = HashSet::new();
+                for (issue, owners) in &prompt.issues {
+                    if owners.is_empty() {
+                        if let Err(e) = mods::disable_skse_plugin_dll(&prompt.target, &issue.file) {
+                            self.set_status(e, true);
+                            self.refresh_mods();
+                            return;
+                        }
+                    } else {
+                        for m in owners {
+                            if turned_off.insert(m.folder.clone())
+                                && let Err(e) =
+                                    mods::set_enabled_for_target(&prompt.target, m, false)
+                            {
+                                self.set_status(format!("Couldn't turn off {}: {e}", m.name), true);
+                                self.refresh_mods();
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.refresh_mods();
+                self.set_status(
+                    format!(
+                        "Turned off {} incompatible mod(s); launching…",
+                        turned_off.len()
+                    ),
+                    false,
+                );
+                self.play_confirmed(&game_id);
+            }
+        }
+    }
+
+    fn wipe_mods_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.wipe_mods_prompt.as_ref() else {
+            return;
+        };
+        let game_name = p.game_name.clone();
+        let loader = p.target.game.loader();
+        let count = p.count;
+        let is_skyrim = p.target.game.is_skyrim();
+        let mut confirm = false;
+        let mut cancel = false;
+
+        egui::Modal::new(egui::Id::unique("wipe-mods-prompt")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(
+                RichText::new(format!("Wipe all mods for {game_name}?"))
+                    .size(18.0)
+                    .strong()
+                    .color(ERROR),
+            );
+            ui.add_space(8.0);
+            let what = if is_skyrim {
+                format!(
+                    "This will permanently delete all {count} staged mod(s), remove deployed mod files and leftover DLLs/behavior outputs from Data/, reset Plugins.txt, and clear recorded Nexus IDs so you can start from scratch."
+                )
+            } else {
+                format!(
+                    "This will permanently delete all {count} mod(s) in Mods/ and clear recorded Nexus IDs so you can start from scratch."
+                )
+            };
+            ui.label(RichText::new(what).color(theme::TEXT_PRIMARY));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Vanilla game files and {loader} are kept."))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("🗑 Yes, wipe all mods").strong().color(ERROR))
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if cancel {
+            self.wipe_mods_prompt = None;
+            return;
+        }
+        if confirm {
+            let p = self.wipe_mods_prompt.take().unwrap();
+            self.wiping_mods = true;
+            self.set_status(format!("Wiping all mods for {}…", p.game_name), false);
+            let target = p.target;
+            let game_id = p.game_id;
+            self.spawn(move || Msg::ModsWiped {
+                game_id,
+                result: mods::wipe_all_mods_for_target(&target),
+            });
         }
     }
 
@@ -2640,6 +3156,7 @@ impl App {
                     );
                     return;
                 };
+                log::info(format!("Nexus link: {domain} mod #{mod_id}, file #{file_id}"));
                 let api_key = self.lib.settings.nexus_api_key.trim().to_string();
                 if api_key.is_empty() {
                     // Never open `&nmm=1` URLs or re-launch tabs here, as that causes browser
@@ -2728,6 +3245,7 @@ impl App {
                             });
                         Msg::NxmInstalled {
                             game_id: gid,
+                            mod_id,
                             label,
                             result: res,
                         }
@@ -2735,6 +3253,604 @@ impl App {
                 }
             }
             Err(e) => self.set_status(e, true),
+        }
+    }
+
+    // ---------- mod requirements (dependencies) ----------
+
+    /// Looks up the requirements of `roots` on Nexus (and theirs) in the background.
+    fn check_requirements(
+        &mut self,
+        game_id: &str,
+        target: ModTarget,
+        roots: Vec<u64>,
+        label: String,
+        auto: bool,
+    ) {
+        if roots.is_empty() {
+            if !auto {
+                self.set_status(
+                    "No mods from Nexus found here to check (install them from Nexus links or archives with their Nexus file names).",
+                    false,
+                );
+            }
+            return;
+        }
+        if !self.deps_checking.insert(game_id.to_string()) {
+            return;
+        }
+        let domain = nexus::domain_for(target.game).to_string();
+        let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+        let gid = game_id.to_string();
+        log::info(format!(
+            "Checking Nexus requirements of {label} ({} mod(s), {domain})",
+            roots.len()
+        ));
+        self.spawn(move || {
+            let installed = mods::installed_nexus_ids(&target);
+            let result = nexus::find_missing_requirements(
+                &domain,
+                target.game,
+                &roots,
+                &installed,
+                &api_key,
+                true,
+            );
+            Msg::DepsChecked {
+                game_id: gid,
+                label,
+                auto,
+                result,
+            }
+        });
+    }
+
+    fn on_deps_checked(
+        &mut self,
+        game_id: String,
+        label: String,
+        auto: bool,
+        result: Result<Vec<MissingDep>, String>,
+    ) {
+        self.deps_checking.remove(&game_id);
+        let Some(target) = self.mod_target(&game_id) else {
+            return;
+        };
+        let mut deps = match result {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(format!("Couldn't check requirements of {label}: {e}"), true);
+                return;
+            }
+        };
+        // The loader is only missing if the game doesn't have it.
+        if target.loader_version().is_some() {
+            deps.retain(|d| d.kind != DepKind::Loader);
+        }
+        // Keep what's already on the open list (and installed since) out of a new one.
+        if let Some(p) = &self.deps_prompt
+            && p.game_id == game_id
+        {
+            deps.retain(|d| d.mod_id.is_none_or(|id| !p.done.contains(&id)));
+        }
+        for d in &deps {
+            log::warn(format!(
+                "Missing requirement: {} [{}] (required by {}){}",
+                d.name,
+                match d.kind {
+                    DepKind::Nexus => format!("Nexus mod #{}", d.mod_id.unwrap_or(0)),
+                    DepKind::Loader => "mod loader".into(),
+                    DepKind::External => "external".into(),
+                    DepKind::Removed => format!("removed from Nexus, mod #{}", d.mod_id.unwrap_or(0)),
+                },
+                d.required_by,
+                if d.url.is_empty() { String::new() } else { format!(" {}", d.url) }
+            ));
+        }
+        if deps.is_empty() {
+            log::info(format!("All requirements of {label} are installed."));
+            if !auto {
+                self.set_status(format!("All requirements of {label} are installed."), false);
+            }
+            return;
+        }
+
+        let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+        let nexus_deps: Vec<MissingDep> = deps
+            .iter()
+            .filter(|d| d.kind == DepKind::Nexus && d.mod_id.is_some())
+            .cloned()
+            .collect();
+        let premium = self.nexus_is_premium() && !api_key.is_empty();
+
+        if premium && !nexus_deps.is_empty() && !self.deps_downloading.contains(&game_id) {
+            // Premium: download every Nexus requirement straight away.
+            self.set_status(
+                format!(
+                    "{label} needs {} more mod(s) — downloading them with your Premium key…",
+                    nexus_deps.len()
+                ),
+                false,
+            );
+            self.premium_download(&game_id, target.clone(), nexus_deps.clone(), label.clone());
+        } else if !nexus_deps.is_empty() {
+            self.set_status(
+                format!(
+                    "{label} needs {} more mod(s). They're listed so you can download them for free.",
+                    nexus_deps.len()
+                ),
+                false,
+            );
+        }
+
+        // List what the user still has to get. Premium: only loader/external ones.
+        let listed: Vec<MissingDep> = deps
+            .into_iter()
+            .filter(|d| !(premium && d.kind == DepKind::Nexus))
+            .collect();
+        if listed.is_empty() {
+            return;
+        }
+        match &mut self.deps_prompt {
+            Some(p) if p.game_id == game_id => {
+                for d in listed {
+                    let dup = p.deps.iter().any(|e| {
+                        e.kind == d.kind && e.name == d.name && e.mod_id == d.mod_id
+                    });
+                    if !dup {
+                        p.deps.push(d);
+                    }
+                }
+                if !p.label.contains(&label) {
+                    p.label = format!("{}, {label}", p.label);
+                }
+            }
+            _ => {
+                self.deps_prompt = Some(DepsPrompt {
+                    game_id,
+                    target,
+                    label,
+                    deps: listed,
+                    done: HashSet::new(),
+                    installing: HashSet::new(),
+                    opened: HashSet::new(),
+                    last_scan: Instant::now(),
+                });
+            }
+        }
+    }
+
+    fn mark_dep_done(&mut self, game_id: &str, mod_id: u64) {
+        if let Some(p) = &mut self.deps_prompt
+            && p.game_id == game_id
+        {
+            p.done.insert(mod_id);
+        }
+    }
+
+    /// Installs requirements the user downloaded by hand once they show up in ~/Downloads.
+    fn scan_downloads_for_deps(&mut self) {
+        let downloads = self.paths.downloads();
+        let Some(p) = &mut self.deps_prompt else { return };
+        if p.last_scan.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        p.last_scan = Instant::now();
+        let pending: Vec<u64> = p
+            .deps
+            .iter()
+            .filter(|d| d.kind == DepKind::Nexus)
+            .filter_map(|d| d.mod_id)
+            .filter(|id| !p.done.contains(id) && !p.installing.contains(id))
+            .collect();
+        let mut jobs = Vec::new();
+        for id in pending {
+            if let Some(nexus::DownloadPresence::Finished(path)) =
+                nexus::check_mod_download_state(&downloads, Some(id), None)
+            {
+                p.installing.insert(id);
+                jobs.push((id, path));
+            }
+        }
+        let (gid, target) = (p.game_id.clone(), p.target.clone());
+        for (id, path) in jobs {
+            log::info(format!(
+                "Found requirement mod #{id} in Downloads: {}",
+                path.display()
+            ));
+            let (gid, target) = (gid.clone(), target.clone());
+            self.spawn(move || {
+                let result = mods::add_for_target(&path, &target);
+                if result.is_ok() {
+                    mods::record_installed_nexus_id(&target, id);
+                }
+                Msg::DepFromDownloads {
+                    game_id: gid,
+                    mod_id: id,
+                    result,
+                }
+            });
+        }
+    }
+
+    fn deps_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.deps_prompt else { return };
+        let premium = self.nexus_is_premium() && !self.lib.settings.nexus_api_key.trim().is_empty();
+        let downloading = self.deps_downloading.contains(&p.game_id);
+        enum A {
+            Open(String, Option<u64>),
+            OpenAll,
+            PremiumAll,
+            Loader,
+            Recheck,
+            Close,
+        }
+        let mut act: Option<A> = None;
+        let mut open = true;
+        let remaining = p
+            .deps
+            .iter()
+            .filter(|d| d.kind != DepKind::Removed)
+            .filter(|d| d.mod_id.is_none_or(|id| !p.done.contains(&id)))
+            .count();
+        egui::Window::new("Missing requirements")
+            .id(egui::Id::unique("deps-prompt"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("{} needs these to work:", p.label))
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                if remaining == 0 {
+                    ui.label(RichText::new("✔ Everything on this list is installed.").color(OK));
+                } else if premium {
+                    ui.label(
+                        RichText::new("Your Premium key downloads Nexus requirements by itself; the ones below have to come from elsewhere.")
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Free account: open each mod, then click Manual Download (or Mod Manager Download). Files that land in ~/Downloads are installed automatically and ticked off here.")
+                            .small()
+                            .weak(),
+                    );
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for d in &p.deps {
+                        let done = d.mod_id.is_some_and(|id| p.done.contains(&id));
+                        let installing = d.mod_id.is_some_and(|id| p.installing.contains(&id));
+                        egui::Frame::NONE
+                            .fill(theme::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            let name = RichText::new(&d.name).strong();
+                                            ui.label(if done { name.color(OK) } else { name });
+                                            let (tag, color) = match d.kind {
+                                                DepKind::Nexus => ("Nexus", ACCENT),
+                                                DepKind::Loader => ("Mod loader", theme::WARN),
+                                                DepKind::External => ("External", theme::TEXT_MUTED),
+                                                DepKind::Removed => ("Removed", ERROR),
+                                            };
+                                            theme::badge(ui, tag, color);
+                                        });
+                                        ui.label(
+                                            RichText::new(format!("Required by {}", d.required_by))
+                                                .small()
+                                                .weak(),
+                                        );
+                                        if !d.notes.is_empty() {
+                                            ui.label(RichText::new(&d.notes).small());
+                                        }
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if done {
+                                            ui.label(RichText::new("✔ Installed").color(OK));
+                                        } else if installing {
+                                            ui.spinner();
+                                            ui.label("Installing…");
+                                        } else {
+                                            match d.kind {
+                                                DepKind::Nexus => {
+                                                    let opened = d.mod_id.is_some_and(|id| p.opened.contains(&id));
+                                                    let txt = if opened { "Open again" } else { "Open on Nexus" };
+                                                    if ui.button(txt).clicked() {
+                                                        act = Some(A::Open(d.url.clone(), d.mod_id));
+                                                    }
+                                                }
+                                                DepKind::Loader => {
+                                                    if ui.button("Install in Mods tab").clicked() {
+                                                        act = Some(A::Loader);
+                                                    }
+                                                }
+                                                DepKind::External => {
+                                                    if !d.url.is_empty() && ui.button("Open link").clicked() {
+                                                        act = Some(A::Open(d.url.clone(), None));
+                                                    }
+                                                }
+                                                DepKind::Removed => {
+                                                    ui.label(RichText::new("Unavailable").weak());
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let nexus_left = p.deps.iter().any(|d| {
+                        d.kind == DepKind::Nexus && d.mod_id.is_some_and(|id| !p.done.contains(&id))
+                    });
+                    if nexus_left {
+                        if premium {
+                            if ui
+                                .add_enabled(!downloading, theme::primary_button("Download all (Premium)"))
+                                .clicked()
+                            {
+                                act = Some(A::PremiumAll);
+                            }
+                        } else if ui.add(theme::primary_button("Open all on Nexus")).clicked() {
+                            act = Some(A::OpenAll);
+                        }
+                    }
+                    if downloading {
+                        ui.spinner();
+                        ui.label("Downloading…");
+                    }
+                    if ui.button("Check again").clicked() {
+                        act = Some(A::Recheck);
+                    }
+                    if ui.button("Close").clicked() {
+                        act = Some(A::Close);
+                    }
+                });
+            });
+        if !open {
+            act = Some(A::Close);
+        }
+        match act {
+            Some(A::Open(url, id)) => {
+                if let (Some(id), Some(p)) = (id, &mut self.deps_prompt) {
+                    p.opened.insert(id);
+                }
+                log::info(format!("Opening {url}"));
+                launch::open_path(Path::new(&url));
+            }
+            Some(A::OpenAll) => {
+                if let Some(p) = &mut self.deps_prompt {
+                    let urls: Vec<(u64, String)> = p
+                        .deps
+                        .iter()
+                        .filter(|d| d.kind == DepKind::Nexus)
+                        .filter_map(|d| d.mod_id.map(|id| (id, d.url.clone())))
+                        .filter(|(id, _)| !p.done.contains(id))
+                        .collect();
+                    for (id, url) in urls {
+                        p.opened.insert(id);
+                        log::info(format!("Opening {url}"));
+                        launch::open_path(Path::new(&url));
+                    }
+                }
+            }
+            Some(A::PremiumAll) => {
+                if let Some(p) = &self.deps_prompt {
+                    let (gid, target, label) = (p.game_id.clone(), p.target.clone(), p.label.clone());
+                    let deps: Vec<MissingDep> = p
+                        .deps
+                        .iter()
+                        .filter(|d| d.kind == DepKind::Nexus)
+                        .filter(|d| d.mod_id.is_some_and(|id| !p.done.contains(&id)))
+                        .cloned()
+                        .collect();
+                    self.premium_download(&gid, target, deps, label);
+                }
+            }
+            Some(A::Loader) => {
+                if let Some(p) = &self.deps_prompt {
+                    let gid = p.game_id.clone();
+                    self.open_mods(&gid);
+                }
+            }
+            Some(A::Recheck) => {
+                if let Some(p) = &self.deps_prompt {
+                    let (gid, target) = (p.game_id.clone(), p.target.clone());
+                    let ids: Vec<u64> = mods::installed_nexus_ids(&target).into_iter().collect();
+                    let label = p.label.clone();
+                    self.deps_prompt = None;
+                    self.check_requirements(&gid, target, ids, label, false);
+                }
+            }
+            Some(A::Close) => self.deps_prompt = None,
+            None => {}
+        }
+    }
+
+    /// Downloads Nexus requirements with a Premium key, one after another.
+    fn premium_download(&mut self, game_id: &str, target: ModTarget, deps: Vec<MissingDep>, label: String) {
+        if deps.is_empty() || !self.deps_downloading.insert(game_id.to_string()) {
+            return;
+        }
+        let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+        let domain = nexus::domain_for(target.game).to_string();
+        let dl_dir = self.paths.data.join("downloads/nexus");
+        let gid = game_id.to_string();
+        self.spawn(move || {
+            let results = deps
+                .into_iter()
+                .map(|d| {
+                    let id = d.mod_id.unwrap_or(0);
+                    log::info(format!("Downloading requirement {} (mod #{id})", d.name));
+                    let r = nexus::download_and_install_requirement(&domain, id, &target, &dl_dir, &api_key);
+                    match &r {
+                        Ok(n) => log::info(format!("Installed requirement {}: {}", d.name, n.join(", "))),
+                        Err(e) => log::error(format!("Requirement {} failed: {e}", d.name)),
+                    }
+                    (d, r)
+                })
+                .collect();
+            Msg::DepsInstalled {
+                game_id: gid,
+                label,
+                results,
+            }
+        });
+    }
+
+    fn on_deps_installed(
+        &mut self,
+        game_id: String,
+        label: String,
+        results: Vec<(MissingDep, Result<Vec<String>, String>)>,
+    ) {
+        self.deps_downloading.remove(&game_id);
+        let mut ok = 0;
+        let mut failed: Vec<MissingDep> = Vec::new();
+        for (mut d, r) in results {
+            match r {
+                Ok(_) => {
+                    ok += 1;
+                    if let Some(id) = d.mod_id {
+                        self.mark_dep_done(&game_id, id);
+                    }
+                }
+                Err(e) => {
+                    // Errors were logged as they happened; keep the reason on the list.
+                    d.notes = if d.notes.is_empty() {
+                        format!("Download failed: {e}")
+                    } else {
+                        format!("Download failed: {e}\n{}", d.notes)
+                    };
+                    failed.push(d);
+                }
+            }
+        }
+        if failed.is_empty() {
+            self.status = Some((format!("Installed {ok} requirement(s) of {label}."), false, Instant::now()));
+            log::info(format!("Installed {ok} requirement(s) of {label}."));
+        } else {
+            let n = failed.len();
+            let target = self.mod_target(&game_id);
+            match &mut self.deps_prompt {
+                Some(p) if p.game_id == game_id => {
+                    for d in failed {
+                        if let Some(e) = p.deps.iter_mut().find(|e| e.mod_id == d.mod_id && e.kind == d.kind) {
+                            e.notes = d.notes;
+                        } else {
+                            p.deps.push(d);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(target) = target {
+                        self.deps_prompt = Some(DepsPrompt {
+                            game_id: game_id.clone(),
+                            target,
+                            label: label.clone(),
+                            deps: failed,
+                            done: HashSet::new(),
+                            installing: HashSet::new(),
+                            opened: HashSet::new(),
+                            last_scan: Instant::now(),
+                        });
+                    }
+                }
+            }
+            // Shown in the status bar only: each failure is already in the Log.
+            self.status = Some((
+                format!("Installed {ok} requirement(s); {n} couldn't be downloaded — they're listed in the Missing requirements window."),
+                true,
+                Instant::now(),
+            ));
+        }
+        if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
+            self.refresh_mods();
+        }
+    }
+
+    // ---------- Log console ----------
+
+    fn toggle_console(&mut self) {
+        self.console_open = !self.console_open;
+        if self.console_open {
+            self.console_seen_errors = log::counts().1;
+        }
+    }
+
+    fn console_panel(&mut self, ui: &mut egui::Ui) {
+        self.console_seen_errors = log::counts().1;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Log").strong().color(theme::TEXT_PRIMARY));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.console_filter)
+                    .hint_text("Filter…")
+                    .desired_width(200.0),
+            );
+            ui.checkbox(&mut self.console_errors_only, "Warnings & errors only");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("✕").on_hover_text("Hide the log (F12)").clicked() {
+                    close = true;
+                }
+                if ui.button("Clear").clicked() {
+                    log::clear();
+                }
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(log::as_text());
+                }
+                if let Some(path) = log::file_path()
+                    && ui
+                        .button("Open log file")
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                {
+                    launch::open_path(&path);
+                }
+            });
+        });
+        ui.separator();
+        let filter = self.console_filter.to_lowercase();
+        let lines: Vec<log::Line> = log::snapshot()
+            .into_iter()
+            .filter(|l| !self.console_errors_only || l.level != log::Level::Info)
+            .filter(|l| filter.is_empty() || l.text.to_lowercase().contains(&filter))
+            .collect();
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_rows(ui, row_h, lines.len(), |ui, range| {
+                for l in &lines[range] {
+                    let color = match l.level {
+                        log::Level::Info => theme::TEXT_PRIMARY,
+                        log::Level::Warn => theme::WARN,
+                        log::Level::Error => ERROR,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(l.stamp()).monospace().color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(format!("{:<5}", l.level.tag())).monospace().color(color));
+                        ui.add(egui::Label::new(RichText::new(&l.text).monospace().color(color)).wrap());
+                    });
+                }
+            });
+        if close {
+            self.console_open = false;
         }
     }
 
@@ -3225,9 +4341,25 @@ impl App {
                 false,
             );
         } else {
-            c.statuses[idx] = ColModStatus::Failed("Manual download URL missing".into());
+            let queue_running = c.queue_running;
+            let queue_auto = queue_running && c.auto_open_next;
             c.waiting_idx = None;
-            self.set_status(format!("{entry_name}: manual download required (no URL)."), true);
+            if queue_running {
+                c.statuses[idx] = ColModStatus::Skipped;
+                log::warn(format!(
+                    "Collection: skipped {entry_name} (manual download URL missing)"
+                ));
+                self.set_status(
+                    format!("Skipped {entry_name}: manual download URL missing."),
+                    true,
+                );
+            } else {
+                c.statuses[idx] = ColModStatus::Failed("Manual download URL missing".into());
+                self.set_status(format!("{entry_name}: manual download required (no URL)."), true);
+            }
+            if queue_auto {
+                self.open_next_collection_mod_in_browser();
+            }
         }
     }
 
@@ -3339,17 +4471,22 @@ impl App {
         let game_id = c.game_id.clone();
         let continue_queue = c.queue_running && c.auto_open_next;
         match result {
-            Ok(_) => {
+            Ok(ref names) => {
                 c.statuses[idx] = ColModStatus::Installed;
                 if let CollectionSource::Nexus { mod_id, .. } = c.spec.mods[idx].source {
-                    mods::record_installed_nexus_id(&c.target, mod_id);
+                    mods::record_installed_nexus_id_for(&c.target, mod_id, names);
                 }
                 self.set_status(format!("Installed {mod_name}."), false);
             }
             Err(e) => {
-                c.statuses[idx] = ColModStatus::Failed(e.clone());
-                c.queue_running = false;
-                self.set_status(format!("{mod_name}: {e}"), true);
+                if c.queue_running {
+                    c.statuses[idx] = ColModStatus::Skipped;
+                    log::warn(format!("Collection: skipped {mod_name} ({e})"));
+                    self.set_status(format!("Skipped {mod_name}: {e}"), true);
+                } else {
+                    c.statuses[idx] = ColModStatus::Failed(e.clone());
+                    self.set_status(format!("{mod_name}: {e}"), true);
+                }
             }
         }
         if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
@@ -3424,7 +4561,14 @@ impl App {
             confirm_remove: None,
             mod_search: String::new(),
             subtab: ModSubTab::Mods,
+            skse_report: None,
+            addrlib_ok: None,
+            behaviors: None,
+            le_animation_mods: Vec::new(),
+            skse_plugin_owners: HashMap::new(),
+            show_all_plugin_issues: false,
         });
+        self.refresh_skyrim_health();
         let gid = id.to_string();
         if !self.loader.latest.contains_key(&gid) && !self.loader.checking.contains(&gid) {
             self.fetch_loader_release(gid, target_clone);
@@ -3451,6 +4595,132 @@ impl App {
             d.mods = mods::list_for_target(&d.target);
             d.plugins = mods::list_skyrim_plugins(&d.target);
             d.confirm_remove = None;
+        }
+        self.refresh_skyrim_health();
+    }
+
+    fn refresh_skyrim_health(&mut self) {
+        if let Some(d) = &mut self.mods
+            && d.target.game.is_skyrim()
+        {
+            d.skse_report = mods::read_skse_report(&d.target);
+            d.addrlib_ok = mods::address_library_ok(&d.target);
+            d.behaviors = Some(mods::behavior_state(&d.target));
+            d.le_animation_mods = mods::mods_with_32bit_animations(&d.target);
+            d.skse_plugin_owners.clear();
+            if let Some(report) = &d.skse_report {
+                for issue in &report.issues {
+                    let owners = mods::mods_owning_skse_plugin(&d.target, &issue.file);
+                    d.skse_plugin_owners.insert(issue.file.to_lowercase(), owners);
+                }
+            }
+        }
+    }
+
+    /// Runs the animation generator (Pandora / Nemesis / FNIS) in the game's prefix.
+    fn run_behavior_generator(&mut self) {
+        let Some(d) = &self.mods else { return };
+        let (gid, target) = (d.id.clone(), d.target.clone());
+        let Some((tool, exe)) = d.behaviors.as_ref().and_then(|b| b.tool.clone()) else {
+            return;
+        };
+        if self.game_running(&gid) {
+            self.set_status("Close the game before generating animations.", true);
+            return;
+        }
+        let Some(prefix) = target.prefix.clone() else {
+            self.set_status(
+                format!("Can't run {}: this game's Wine/Proton prefix wasn't found. Start the game once first.", tool.label()),
+                true,
+            );
+            return;
+        };
+        let Some(runner) = self.resolve(&RunnerChoice::Auto) else {
+            self.set_status(format!("Can't run {}: no Proton or Wine found (Updates tab).", tool.label()), true);
+            return;
+        };
+        let log_path = self.paths.logs.join("behavior-generator.log");
+        let before = mods::master_behavior_file(&target)
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        let started = std::time::SystemTime::now();
+        match launch::windows_command(&self.env, &exe, &[], &prefix, &runner, &gid)
+            .and_then(|c| launch::spawn_logged(c, &log_path))
+        {
+            Ok(mut child) => {
+                self.behaviors_running.insert(gid.clone());
+                log::info(format!("Started {} ({}) with {}", tool.label(), exe.display(), runner.label()));
+                let how = match tool {
+                    mods::BehaviorTool::Nemesis => "tick the patches you want, click Update Engine, then Launch Nemesis Behavior Engine and wait for it to finish",
+                    mods::BehaviorTool::Pandora => "click Launch and wait for it to finish",
+                    mods::BehaviorTool::Fnis => "tick the patches you want, click Create FNIS Behavior and wait for it to finish",
+                };
+                self.set_status(format!("{} is open: {how}, then close it.", tool.label()), false);
+                self.spawn(move || {
+                    let _ = child.wait();
+                    launch::wait_for_prefix(&prefix, &runner);
+                    let after = mods::master_behavior_file(&target)
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok());
+                    let generated = after.is_some_and(|a| a >= started && Some(a) != before);
+                    if generated {
+                        mods::record_behaviors_generated(&target);
+                    }
+                    Msg::BehaviorsDone {
+                        game_id: gid,
+                        tool: tool.label(),
+                        generated,
+                    }
+                });
+            }
+            Err(e) => self.set_status(format!("Couldn't start {}: {e}", tool.label()), true),
+        }
+    }
+
+    /// Gets Address Library for the game's exact version (Premium: downloads it).
+    fn fix_address_library(&mut self) {
+        let Some(d) = &self.mods else { return };
+        let target = d.target.clone();
+        let gid = d.id.clone();
+        let Some(ver) = target.game_version() else { return };
+        let ver = ver.trim_end_matches(".0").to_string();
+        let domain = nexus::domain_for(target.game).to_string();
+        let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+        if self.nexus_is_premium() && !api_key.is_empty() {
+            self.set_status(format!("Downloading Address Library for Skyrim {ver}…"), false);
+            let dl_dir = self.paths.data.join("downloads/nexus");
+            let id = nexus::ADDRESS_LIBRARY_MOD;
+            self.spawn(move || {
+                let result = nexus::pick_file_named(&domain, id, &ver, &api_key).and_then(|(file_id, name)| {
+                    log::info(format!("Address Library: downloading '{name}' (#{file_id})"));
+                    let url = nexus::resolve_download_url(&domain, id, file_id, None, &api_key)?;
+                    let archive = nexus::download_archive(&url, &dl_dir, &format!("nexus-{id}-{file_id}.zip"), |_, _| {})?;
+                    let out = mods::add_for_target_with_fomod(
+                        &archive,
+                        &target,
+                        &[],
+                        Some("Address Library for SKSE Plugins"),
+                    );
+                    let _ = std::fs::remove_file(&archive);
+                    if let Ok(ref names) = out {
+                        mods::record_installed_nexus_id_for(&target, id, names);
+                    }
+                    out
+                });
+                Msg::NxmInstalled {
+                    game_id: gid,
+                    mod_id: id,
+                    label: "Address Library".into(),
+                    result,
+                }
+            });
+        } else {
+            let url = nexus::mod_files_page(&domain, nexus::ADDRESS_LIBRARY_MOD);
+            launch::open_path(Path::new(&url));
+            self.set_status(
+                format!("Opened Address Library on Nexus: download \"All in One ({ver}.0)\" (Manual or Mod Manager Download), then drop it on the Mods tab."),
+                false,
+            );
         }
     }
 
@@ -3522,6 +4792,46 @@ impl App {
     fn install_loader(&mut self, rel: LoaderRelease) {
         let Some(d) = &self.mods else { return };
         if self.loader.progress.is_some() {
+            return;
+        }
+        // Some SKSE builds are only published on Nexus Mods.
+        if let Some((domain, mod_id)) = rel.nexus_page() {
+            let target = d.target.clone();
+            let loader = target.game.loader();
+            let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+            if self.nexus_is_premium() && !api_key.is_empty() {
+                log::info(format!("Downloading {loader} {} from Nexus (Premium)", rel.tag));
+                self.loader.progress = Some((0, 0));
+                let dl_dir = self.paths.data.join("downloads/nexus");
+                let gog = target.is_gog_skyrim();
+                self.spawn(move || {
+                    let res = nexus::pick_file_by_version(&domain, mod_id, &rel.tag, gog, &api_key)
+                        .and_then(|(file_id, name)| {
+                            log::info(format!("{loader}: downloading '{name}' (#{file_id})"));
+                            nexus::resolve_download_url(&domain, mod_id, file_id, None, &api_key)
+                                .and_then(|url| {
+                                    nexus::download_archive(&url, &dl_dir, &format!("skse-{}.7z", rel.tag), |_, _| {})
+                                })
+                        })
+                        .and_then(|archive| {
+                            let r = mods::install_skse_from_nexus_archive(&archive, &target, &rel.tag);
+                            let _ = std::fs::remove_file(&archive);
+                            r
+                        });
+                    Msg::LoaderInstalled(res)
+                });
+            } else {
+                log::info(format!("Opening {} for {loader} {}", rel.url, rel.tag));
+                launch::open_path(Path::new(&rel.url));
+                self.set_status(
+                    format!(
+                        "{loader} {} for your game is only on Nexus Mods — opened its page. Download the {} file (Manual or Mod Manager Download), then drop it here or use \"📦 From .7z/.zip…\".",
+                        rel.tag,
+                        if target.is_gog_skyrim() { "GOG" } else { "Steam" }
+                    ),
+                    false,
+                );
+            }
             return;
         }
         self.loader.progress = Some((0, rel.size));
@@ -3675,6 +4985,9 @@ impl App {
         let collection_loading = self.collection_loading;
         let nexus_premium = self.nexus_is_premium();
         let nexus_checking = self.nexus_checking;
+        let deps_checking = self.deps_checking.contains(&id);
+        let behaviors_running = self.behaviors_running.contains(&id);
+        let wiping_mods = self.wiping_mods;
 
         let switch_options: Vec<(String, String)> = games
             .iter()
@@ -3722,6 +5035,9 @@ impl App {
             ClearNexusKey,
         }
         let mut col_action: Option<ColUiAction> = None;
+        let mut disable_le_mod: Option<PathBuf> = None;
+        let mut disable_skse_dll: Option<String> = None;
+        let mut turn_off_skse_mods: Option<Vec<ModInfo>> = None;
         let mut nexus_dirty = false;
 
         // Top click-through breadcrumb + game header (always visible at the top).
@@ -3806,6 +5122,275 @@ impl App {
 
         ui.add_space(12.0);
 
+        // Skyrim health closure: rendered at the bottom of the Mods menu.
+        let render_game_health = |ui: &mut egui::Ui,
+                                  action: &mut Option<&str>,
+                                  disable_le_mod: &mut Option<PathBuf>,
+                                  disable_skse_dll: &mut Option<String>,
+                                  turn_off_skse_mods: &mut Option<Vec<ModInfo>>| {
+            if !is_skyrim || d.loader_version.is_none() {
+                return;
+            }
+            let game_ver = d
+                .game_version
+                .as_deref()
+                .map(|v| v.trim_end_matches(".0").to_string())
+                .unwrap_or_default();
+            let mut problems = 0;
+            if d.behaviors.as_ref().is_some_and(|b| b.needs_run) {
+                problems += 1;
+            }
+            if d.addrlib_ok == Some(false) {
+                problems += 1;
+            }
+            let plugin_issues = d.skse_report.as_ref().map(|r| r.issues.len()).unwrap_or(0);
+            if plugin_issues > 0 {
+                problems += 1;
+            }
+            problems += d.le_animation_mods.len();
+            egui::Frame::NONE
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(
+                    1.0,
+                    if problems > 0 { theme::WARN } else { theme::BORDER_SUBTLE },
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Game health").strong().color(theme::TEXT_PRIMARY));
+                        if problems == 0 {
+                            theme::badge(ui, "All good", OK);
+                        } else {
+                            theme::badge(ui, &format!("{problems} to fix"), theme::WARN);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("↻ Recheck").clicked() {
+                                *action = Some("health-refresh");
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    // 0. Mods made for old Skyrim LE (32-bit animations): the worst offenders.
+                    for (folder, name, count) in &d.le_animation_mods {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "⛔ {name} is made for old Skyrim LE: {count} of its animation files are 32-bit, which {edition} can't use (frozen player, T-posing NPCs)."
+                                ))
+                                .color(ERROR),
+                            );
+                            if ui
+                                .add_enabled(!running, theme::primary_button("Turn off"))
+                                .on_hover_text("Turns the mod off and puts back the files it replaced. Then run the animation generator again.")
+                                .clicked()
+                            {
+                                *disable_le_mod = Some(folder.clone());
+                            }
+                        });
+                    }
+                    if !d.le_animation_mods.is_empty() {
+                        ui.add_space(4.0);
+                    }
+
+                    // 1. Animations.
+                    if let Some(b) = &d.behaviors {
+                        ui.horizontal_wrapped(|ui| {
+                            match &b.tool {
+                                None => {
+                                    ui.label(RichText::new("Animations: no generator installed (only needed for animation mods).").weak());
+                                }
+                                Some((tool, _)) => {
+                                    if behaviors_running {
+                                        ui.spinner();
+                                        ui.label(format!("{} is open — run it to the end, then close it.", tool.label()));
+                                    } else if b.needs_run {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⚠ Animations need generating: mods changed since {} last ran here. Without it you can get stuck in place and NPCs T-pose.",
+                                                tool.label()
+                                            ))
+                                            .color(theme::WARN),
+                                        );
+                                    } else {
+                                        let when = b.last_run.map(|t| format!(" ({})", fmt_date(t))).unwrap_or_default();
+                                        ui.label(RichText::new(format!("✔ Animations generated with {}{when}", tool.label())).color(OK));
+                                    }
+                                    if !behaviors_running
+                                        && ui
+                                            .add_enabled(
+                                                !running,
+                                                if b.needs_run {
+                                                    theme::primary_button(format!("Run {}", tool.label()))
+                                                } else {
+                                                    egui::Button::new(format!("Run {} again", tool.label()))
+                                                },
+                                            )
+                                            .on_disabled_hover_text("Close the game first")
+                                            .clicked()
+                                    {
+                                        *action = Some("run-behaviors");
+                                    }
+                                }
+                            }
+                        });
+                        if b.found.len() > 1 {
+                            let names: Vec<&str> = b.found.iter().map(|t| t.label()).collect();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Several animation generators are installed ({}). Use only {} — running another afterwards overwrites its output.",
+                                    names.join(", "),
+                                    b.found[0].label()
+                                ))
+                                .small()
+                                .color(theme::WARN),
+                            );
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    // 2. Address Library.
+                    match d.addrlib_ok {
+                        Some(false) => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⚠ Address Library doesn't cover Skyrim {game_ver}, so most SKSE plugins are switched off."
+                                    ))
+                                    .color(theme::WARN),
+                                );
+                                let label = if nexus_premium { "Update Address Library" } else { "Get it from Nexus…" };
+                                if ui.add(theme::primary_button(label)).clicked() {
+                                    *action = Some("fix-addrlib");
+                                }
+                            });
+                        }
+                        Some(true) => {
+                            ui.label(RichText::new(format!("✔ Address Library covers Skyrim {game_ver}")).color(OK));
+                        }
+                        None => {}
+                    }
+                    ui.add_space(4.0);
+
+                    // 3. SKSE plugins that didn't load.
+                    match &d.skse_report {
+                        None => {
+                            ui.label(RichText::new("SKSE plugins: start the game once with SKSE to check them.").weak());
+                        }
+                        Some(r) => {
+                            let when = r
+                                .when
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| fmt_date(d.as_secs()))
+                                .unwrap_or_default();
+                            let any_owned = r.issues.iter().any(|i| {
+                                d.skse_plugin_owners
+                                    .get(&i.file.to_lowercase())
+                                    .is_some_and(|v| !v.is_empty())
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if r.issues.is_empty() && r.resolved_since_run > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "✔ {} broken SKSE plugin(s) removed/disabled since last start ({when}); {} loaded.",
+                                            r.resolved_since_run,
+                                            r.loaded.len()
+                                        ))
+                                        .color(OK),
+                                    );
+                                } else if r.issues.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("✔ All {} SKSE plugins loaded (game start {when})", r.loaded.len()))
+                                            .color(OK),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "⚠ {} SKSE plugin(s) didn't load at the last game start ({when}); {} did.",
+                                            r.issues.len(),
+                                            r.loaded.len()
+                                        ))
+                                        .color(theme::WARN),
+                                    );
+                                }
+                                if let Some(rt) = &r.runtime {
+                                    ui.label(RichText::new(format!("SKSE {rt}")).small().weak());
+                                }
+                                if !r.issues.is_empty() {
+                                    if ui
+                                        .add_enabled(!running, theme::primary_button("Disable broken DLLs"))
+                                        .on_hover_text("Renames each incompatible .dll in Data/SKSE/Plugins/ to .dll.disabled so the SKSE error popup stops")
+                                        .clicked()
+                                    {
+                                        *action = Some("disable-all-skse-dlls");
+                                    }
+                                    if any_owned
+                                        && ui
+                                            .add_enabled(!running, egui::Button::new("Turn off incompatible mods"))
+                                            .on_hover_text("Turns off all mods that own incompatible SKSE DLLs")
+                                            .clicked()
+                                    {
+                                        *action = Some("turn-off-all-skse-mods");
+                                    }
+                                }
+                                if ui.small_button("Open SKSE log").clicked() {
+                                    *action = Some("open-skse-log");
+                                }
+                            });
+                            let shown = if d.show_all_plugin_issues { r.issues.len() } else { r.issues.len().min(6) };
+                            for i in &r.issues[..shown] {
+                                let owners = d
+                                    .skse_plugin_owners
+                                    .get(&i.file.to_lowercase())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("• {}", i.name)).strong());
+                                    ui.label(RichText::new(format!("({})", i.file)).small().weak());
+                                    if !owners.is_empty() {
+                                        let onames: Vec<&str> =
+                                            owners.iter().map(|m| m.name.as_str()).collect();
+                                        ui.label(
+                                            RichText::new(format!("from {}", onames.join(", ")))
+                                                .small()
+                                                .color(ACCENT),
+                                        );
+                                    }
+                                    ui.label(RichText::new(&i.hint).small());
+                                    if !owners.is_empty()
+                                        && ui
+                                            .add_enabled(!running, egui::Button::new("Turn off").small())
+                                            .on_hover_text("Turns off the mod(s) that provide this DLL")
+                                            .clicked()
+                                    {
+                                        *turn_off_skse_mods = Some(owners);
+                                    }
+                                    if ui
+                                        .add_enabled(!running, egui::Button::new("Disable DLL").small())
+                                        .on_hover_text("Renames this .dll to .dll.disabled in Data/SKSE/Plugins/")
+                                        .clicked()
+                                    {
+                                        *disable_skse_dll = Some(i.file.clone());
+                                    }
+                                });
+                            }
+                            if r.issues.len() > 6 {
+                                let txt = if d.show_all_plugin_issues {
+                                    "Show fewer".to_string()
+                                } else {
+                                    format!("Show all {}", r.issues.len())
+                                };
+                                if ui.small_button(txt).clicked() {
+                                    *action = Some("toggle-plugin-issues");
+                                }
+                            }
+                        }
+                    }
+                });
+        };
+
         // Left column: Mod Activation Center + Drag & Drop Mods.
         let render_left_controls = |ui: &mut egui::Ui,
                                     action: &mut Option<&str>,
@@ -3854,9 +5439,13 @@ impl App {
                                 .loader_version
                                 .as_deref()
                                 .is_none_or(|v| selfupdate::newer(&rel.tag, v));
+                            let from_nexus = rel.nexus_page().is_some() && !nexus_premium;
                             let label = match &d.loader_version {
+                                None if from_nexus => format!("Get {loader} {} from Nexus…", rel.tag),
                                 None => format!("Install mod framework ({loader} {})", rel.tag),
+                                Some(_) if newer && from_nexus => format!("Get {loader} {} from Nexus…", rel.tag),
                                 Some(_) if newer => format!("Update mod framework to {}", rel.tag),
+                                Some(_) if from_nexus => format!("Reinstall {loader} {} from Nexus…", rel.tag),
                                 Some(_) => "Reinstall mod framework".to_string(),
                             };
                             let resp = if newer {
@@ -3866,8 +5455,10 @@ impl App {
                             };
                             if resp
                                 .on_disabled_hover_text("Close the game first")
-                                .on_hover_text(if is_skyrim {
-                                    "Downloads the matching SKSE build from skse.silverlock.org"
+                                .on_hover_text(if from_nexus {
+                                    "This SKSE build is only published on Nexus Mods: opens its page so you can download it for free, then drop the file here"
+                                } else if is_skyrim {
+                                    "Downloads the SKSE build that matches your game version"
                                 } else {
                                     "Downloads SMAPI from GitHub releases (Pathoschild/SMAPI)"
                                 })
@@ -3923,6 +5514,28 @@ impl App {
                         {
                             *action = Some("disable-all");
                         }
+                        if ui
+                            .add_enabled(!deps_checking, egui::Button::new("Check requirements"))
+                            .on_hover_text("Look up on Nexus Mods what your installed mods need and isn't installed yet")
+                            .clicked()
+                        {
+                            *action = Some("check-deps");
+                        }
+                    }
+                    if wiping_mods {
+                        ui.spinner();
+                        ui.label(RichText::new("Wiping mods…").small().weak());
+                    } else if (count > 0 || is_skyrim)
+                        && ui
+                            .add_enabled(
+                                !running && !d.adding,
+                                egui::Button::new(RichText::new("🗑 Wipe all…").color(ERROR)),
+                            )
+                            .on_disabled_hover_text("Close the game first")
+                            .on_hover_text("Remove all installed mods and leftover files to start from scratch")
+                            .clicked()
+                    {
+                        *action = Some("wipe-all");
                     }
                 });
 
@@ -4052,6 +5665,7 @@ impl App {
 
         // Right column: spacious full-height Installed Mods list, Plugins (Skyrim), and Collections.
         let render_right_list = |ui: &mut egui::Ui,
+                                 list_max_h: f32,
                                  mod_search: &mut String,
                                  subtab: &mut ModSubTab,
                                  toggle: &mut Option<(ModInfo, bool)>,
@@ -4082,7 +5696,9 @@ impl App {
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_min_height(ui.available_height());
+                    if ui.available_height().is_finite() {
+                        ui.set_min_height(ui.available_height());
+                    }
 
                     ui.horizontal(|ui| {
                         if theme::nav_pill(
@@ -4159,6 +5775,11 @@ impl App {
                             } else {
                                 egui::ScrollArea::vertical()
                                     .id_salt("mods_list_full_scroll")
+                                    .min_scrolled_height(list_max_h)
+                                    .max_height(list_max_h)
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    )
                                     .auto_shrink(false)
                                     .show(ui, |ui| {
                                         for m in filtered {
@@ -4304,6 +5925,11 @@ impl App {
                             } else {
                                 egui::ScrollArea::vertical()
                                     .id_salt("skyrim_plugins_full_scroll")
+                                    .min_scrolled_height(list_max_h)
+                                    .max_height(list_max_h)
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    )
                                     .auto_shrink(false)
                                     .show(ui, |ui| {
                                         for p in filtered_plugins {
@@ -4717,10 +6343,14 @@ impl App {
                                     });
                                 ui.add_space(10.0);
 
-                                let avail_h = ui.available_height().max(260.0);
+                                let avail_h = (list_max_h - 140.0).max(260.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("collection_mods_scroll")
+                                    .min_scrolled_height(avail_h)
                                     .max_height(avail_h)
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    )
                                     .auto_shrink(false)
                                     .show(ui, |ui| {
                                         for (idx, entry) in col.spec.mods.iter().enumerate() {
@@ -5008,54 +6638,55 @@ impl App {
                 });
         };
 
-        if ui.available_width() >= 900.0 {
-            let total_h = ui.available_height();
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(380.0, total_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("mods_left_col_scroll")
-                            .auto_shrink(false)
-                            .show(ui, |ui| {
+        let page_avail_h = ui.available_height();
+        let wide = ui.available_width() >= 900.0;
+        egui::ScrollArea::vertical()
+            .id_salt("mods_page_scroll")
+            .auto_shrink(false)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                if wide {
+                    let col_h = page_avail_h.clamp(500.0, 640.0);
+                    let list_max_h = (col_h - 104.0).max(360.0);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(380.0, col_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
                                 render_left_controls(ui, &mut action, &mut mods_off);
-                            });
-                    },
-                );
-                ui.add_space(12.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), total_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        render_right_list(
-                            ui,
-                            &mut mod_search,
-                            &mut subtab,
-                            &mut toggle,
-                            &mut remove_mod,
-                            &mut confirm_remove,
-                            &mut plugin_toggle,
-                            &mut plugin_move,
-                            &mut self.collection_input,
-                            &mut self.collection,
-                            &mut self.lib.settings.nexus_api_key,
-                            &mut self.nexus_key_visible,
-                            &mut self.nexus_user,
-                            &mut nexus_dirty,
-                            &mut col_action,
+                            },
                         );
-                    },
-                );
-            });
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("mods_narrow_scroll")
-                .auto_shrink(false)
-                .show(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), col_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                render_right_list(
+                                    ui,
+                                    list_max_h,
+                                    &mut mod_search,
+                                    &mut subtab,
+                                    &mut toggle,
+                                    &mut remove_mod,
+                                    &mut confirm_remove,
+                                    &mut plugin_toggle,
+                                    &mut plugin_move,
+                                    &mut self.collection_input,
+                                    &mut self.collection,
+                                    &mut self.lib.settings.nexus_api_key,
+                                    &mut self.nexus_key_visible,
+                                    &mut self.nexus_user,
+                                    &mut nexus_dirty,
+                                    &mut col_action,
+                                );
+                            },
+                        );
+                    });
+                } else {
                     render_left_controls(ui, &mut action, &mut mods_off);
                     render_right_list(
                         ui,
+                        420.0,
                         &mut mod_search,
                         &mut subtab,
                         &mut toggle,
@@ -5071,8 +6702,17 @@ impl App {
                         &mut nexus_dirty,
                         &mut col_action,
                     );
-                });
-        }
+                }
+
+                ui.add_space(12.0);
+                render_game_health(
+                    ui,
+                    &mut action,
+                    &mut disable_le_mod,
+                    &mut disable_skse_dll,
+                    &mut turn_off_skse_mods,
+                );
+            });
 
         if nexus_dirty {
             self.dirty = true;
@@ -5106,10 +6746,43 @@ impl App {
             self.refresh_mods();
         }
         if let Some(m) = remove_mod {
+            let mut removed_ok = false;
+            let mut removed_target = None;
             if let Some(d) = &self.mods {
                 match mods::remove_for_target(&d.target, &m) {
-                    Ok(()) => self.set_status(format!("Removed mod {}.", m.name), false),
+                    Ok(()) => {
+                        removed_ok = true;
+                        removed_target = Some(d.target.clone());
+                        self.set_status(format!("Removed mod {}.", m.name), false);
+                    }
                     Err(e) => self.set_status(e, true),
+                }
+            }
+            if removed_ok
+                && let Some(target) = removed_target
+                && let Some(col) = &mut self.collection
+            {
+                let installed_ids = mods::installed_nexus_ids(&target);
+                let del_norm = normalize(&m.name);
+                for (idx, entry) in col.spec.mods.iter().enumerate() {
+                    if col.statuses.get(idx) == Some(&ColModStatus::Installed) {
+                        let name_match = !del_norm.is_empty() && normalize(&entry.name) == del_norm;
+                        let id_missing = match entry.source {
+                            CollectionSource::Nexus { mod_id, .. } => {
+                                if name_match {
+                                    mods::remove_nexus_id(&target, mod_id);
+                                    true
+                                } else {
+                                    !installed_ids.contains(&mod_id)
+                                }
+                            }
+                            _ => name_match,
+                        };
+                        if name_match || id_missing {
+                            col.statuses[idx] = ColModStatus::Pending;
+                            col.opened_in_browser.remove(&idx);
+                        }
+                    }
                 }
             }
             self.refresh_mods();
@@ -5207,6 +6880,46 @@ impl App {
                 }
             }
         }
+        if let Some(dll) = disable_skse_dll {
+            if let Some(d) = &self.mods {
+                match mods::disable_skse_plugin_dll(&d.target, &dll) {
+                    Ok(()) => self.set_status(format!("Disabled {dll} ({dll}.disabled)."), false),
+                    Err(e) => self.set_status(e, true),
+                }
+            }
+            self.refresh_mods();
+        }
+        if let Some(owners) = turn_off_skse_mods {
+            if let Some(d) = &self.mods {
+                let target = d.target.clone();
+                let mut count = 0usize;
+                for m in owners {
+                    if let Err(e) = mods::set_enabled_for_target(&target, &m, false) {
+                        self.set_status(format!("Couldn't turn off {}: {e}", m.name), true);
+                        break;
+                    }
+                    count += 1;
+                }
+                if count > 0 {
+                    self.set_status(format!("Turned off {count} incompatible mod(s)."), false);
+                }
+            }
+            self.refresh_mods();
+        }
+        if let Some(folder) = disable_le_mod
+            && let Some(d) = &self.mods
+            && let Some(m) = d.mods.iter().find(|m| m.folder == folder).cloned()
+        {
+            let target = d.target.clone();
+            match mods::set_enabled_for_target(&target, &m, false) {
+                Ok(()) => self.set_status(
+                    format!("Turned off {}. Now run the animation generator again (untick it there too).", m.name),
+                    false,
+                ),
+                Err(e) => self.set_status(format!("Couldn't turn off {}: {e}", m.name), true),
+            }
+            self.refresh_mods();
+        }
         match action {
             Some("play") => self.play(&id),
             Some("stop") => self.stop_game(&id),
@@ -5237,6 +6950,107 @@ impl App {
                     }
                 }
                 self.refresh_mods();
+            }
+            Some("wipe-all") => {
+                if let Some(d) = &self.mods {
+                    self.wipe_mods_prompt = Some(WipeModsPrompt {
+                        game_id: d.id.clone(),
+                        game_name: game.name.clone(),
+                        target: d.target.clone(),
+                        count: d.mods.len(),
+                    });
+                }
+            }
+            Some("run-behaviors") => self.run_behavior_generator(),
+            Some("fix-addrlib") => self.fix_address_library(),
+            Some("disable-all-skse-dlls") => {
+                if let Some(d) = &self.mods
+                    && let Some(report) = &d.skse_report
+                {
+                    let target = d.target.clone();
+                    let files: Vec<String> = report.issues.iter().map(|i| i.file.clone()).collect();
+                    let mut n = 0usize;
+                    for f in files {
+                        if let Err(e) = mods::disable_skse_plugin_dll(&target, &f) {
+                            self.set_status(e, true);
+                            break;
+                        }
+                        n += 1;
+                    }
+                    if n > 0 {
+                        self.set_status(format!("Disabled {n} incompatible SKSE DLL(s)."), false);
+                    }
+                }
+                self.refresh_mods();
+            }
+            Some("turn-off-all-skse-mods") => {
+                if let Some(d) = &self.mods
+                    && let Some(report) = &d.skse_report
+                {
+                    let target = d.target.clone();
+                    let issues = report.issues.clone();
+                    let owners_map = d.skse_plugin_owners.clone();
+                    let mut turned_off: HashSet<PathBuf> = HashSet::new();
+                    let mut disabled_dlls = 0usize;
+                    for issue in issues {
+                        let owners = owners_map
+                            .get(&issue.file.to_lowercase())
+                            .cloned()
+                            .unwrap_or_default();
+                        if owners.is_empty() {
+                            if let Err(e) = mods::disable_skse_plugin_dll(&target, &issue.file) {
+                                self.set_status(e, true);
+                                break;
+                            }
+                            disabled_dlls += 1;
+                        } else {
+                            for m in owners {
+                                if turned_off.insert(m.folder.clone())
+                                    && let Err(e) = mods::set_enabled_for_target(&target, &m, false)
+                                {
+                                    self.set_status(format!("Couldn't turn off {}: {e}", m.name), true);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.set_status(
+                        format!(
+                            "Turned off {} incompatible mod(s){}.",
+                            turned_off.len(),
+                            if disabled_dlls > 0 {
+                                format!(" and disabled {disabled_dlls} orphan DLL(s)")
+                            } else {
+                                String::new()
+                            }
+                        ),
+                        false,
+                    );
+                }
+                self.refresh_mods();
+            }
+            Some("health-refresh") => {
+                self.refresh_skyrim_health();
+                self.set_status("Rechecked SKSE plugins, Address Library and animations.", false);
+            }
+            Some("open-skse-log") => {
+                if let Some(p) = self.mods.as_ref().and_then(|d| d.skse_report.as_ref()).map(|r| r.log.clone()) {
+                    launch::open_path(&p);
+                }
+            }
+            Some("toggle-plugin-issues") => {
+                if let Some(d) = &mut self.mods {
+                    d.show_all_plugin_issues = !d.show_all_plugin_issues;
+                }
+            }
+            Some("check-deps") => {
+                if let Some(d) = &self.mods {
+                    let target = d.target.clone();
+                    let mut ids: Vec<u64> = mods::installed_nexus_ids(&target).into_iter().collect();
+                    ids.sort_unstable();
+                    let label = format!("Your {} mods", target.game.edition_label());
+                    self.check_requirements(&id, target, ids, label, false);
+                }
             }
             Some("browse") => self.pick_mods(false),
             Some("browse-folder") => self.pick_mods(true),
@@ -5532,6 +7346,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages();
         self.wayland_drops();
+        self.scan_downloads_for_deps();
         if let Some(c) = &self.collection
             && (c.queue_running
                 || c.waiting_idx.is_some()
@@ -5570,8 +7385,13 @@ impl eframe::App for App {
             || self.activity.installing()
             || !self.activity.steam_running.is_empty()
             || self.loader.progress.is_some();
-        let interval = if col_active {
+        let deps_active = self.deps_prompt.is_some()
+            || !self.deps_checking.is_empty()
+            || !self.deps_downloading.is_empty();
+        let interval = if col_active || deps_active {
             Duration::from_millis(800)
+        } else if self.console_open {
+            Duration::from_millis(500)
         } else if busy {
             Duration::from_secs(3)
         } else {
@@ -5586,9 +7406,25 @@ impl eframe::App for App {
         egui::Panel::top("top")
             .frame(theme::bar_frame(theme::BG_HEADER, true))
             .show(ui, |ui| self.top_bar(ui));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F12)) {
+            self.toggle_console();
+        }
         egui::Panel::bottom("status")
             .frame(theme::bar_frame(theme::BG_HEADER, false))
             .show(ui, |ui| self.status_bar(ui));
+        if self.console_open {
+            egui::Panel::bottom("console")
+                .resizable(true)
+                .default_size(240.0)
+                .min_size(120.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::BG_HEADER)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .inner_margin(Margin::symmetric(12, 8)),
+                )
+                .show(ui, |ui| self.console_panel(ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_CANVAS).inner_margin(Margin::symmetric(18, 12)))
             .show(ui, |ui| match self.tab {

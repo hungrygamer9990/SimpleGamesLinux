@@ -208,10 +208,12 @@ impl ModTarget {
             return None;
         }
         let user_dir = pick_wine_user_dir(&users_dir)?;
-        let local = user_dir.join("AppData/Local");
+        let local = find_dir_ci(&user_dir, "AppData")
+            .and_then(|d| find_dir_ci(&d, "Local"))
+            .unwrap_or_else(|| user_dir.join("AppData/Local"));
         let folder = match self.game {
             Moddable::SkyrimSE => {
-                if self.is_gog_skyrim() || local.join("Skyrim Special Edition GOG").is_dir() {
+                if self.is_gog_skyrim() || find_dir_ci(&local, "Skyrim Special Edition GOG").is_some() {
                     "Skyrim Special Edition GOG"
                 } else {
                     "Skyrim Special Edition"
@@ -221,7 +223,9 @@ impl ModTarget {
             Moddable::SkyrimVR => "Skyrim VR",
             Moddable::StardewValley => return None,
         };
-        Some(local.join(folder).join("plugins.txt"))
+        let dir = find_dir_ci(&local, folder).unwrap_or_else(|| local.join(folder));
+        let existing = find_file_ci(&dir, "plugins.txt");
+        Some(existing.unwrap_or_else(|| dir.join("plugins.txt")))
     }
 }
 
@@ -521,6 +525,14 @@ fn pick_skse_from_html(
     game_ver: Option<&str>,
     is_gog: bool,
 ) -> Result<LoaderRelease, String> {
+    // The page lists one build per game version ("build 2.3.1 (game version 1.7.104)"),
+    // linking either an archive or, for some builds, the Nexus Mods page.
+    if edition == Moddable::SkyrimSE {
+        let listed = parse_skse_listing(html);
+        if !listed.is_empty() {
+            return pick_listed_skse(&listed, game_ver, is_gog);
+        }
+    }
     let links = extract_hrefs(html);
     let wanted_prefix = match edition {
         Moddable::SkyrimSE => "skse64_",
@@ -580,6 +592,118 @@ fn pick_skse_from_html(
     let file_name = picked.rsplit('/').next().unwrap_or(picked);
     let tag = parse_skse_tag(file_name);
     Ok(LoaderRelease { tag, url, size: 0 })
+}
+
+/// One build as skse.silverlock.org lists it.
+#[derive(Clone, Debug, PartialEq)]
+struct ListedSkse {
+    text: String,
+    build: String,
+    game_version: String,
+    href: String,
+}
+
+/// Reads "… build X (game version Y): <a href=…>" entries for SKSE64 (not VR/classic).
+fn parse_skse_listing(html: &str) -> Vec<ListedSkse> {
+    fn num_after(text: &str, key: &str) -> Option<String> {
+        let lower = text.to_lowercase();
+        let at = lower.find(key)? + key.len();
+        let v: String = text[at..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let v = v.trim_end_matches('.').to_string();
+        (!v.is_empty()).then_some(v)
+    }
+    html.split("<p")
+        .filter_map(|block| {
+            let block = block.split("</p>").next().unwrap_or(block);
+            let mut text = String::new();
+            let mut in_tag = false;
+            for c in block.chars() {
+                match c {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => text.push(c),
+                    _ => {}
+                }
+            }
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let lower = text.to_lowercase();
+            if lower.contains(" vr ") || lower.contains("classic") {
+                return None;
+            }
+            let game_version = num_after(&text, "game version")?;
+            let build = num_after(&text, "build")?;
+            let href = extract_hrefs(block).into_iter().next()?;
+            Some(ListedSkse {
+                text,
+                build,
+                game_version,
+                href,
+            })
+        })
+        .collect()
+}
+
+fn pick_listed_skse(
+    listed: &[ListedSkse],
+    game_ver: Option<&str>,
+    is_gog: bool,
+) -> Result<LoaderRelease, String> {
+    let fits = |e: &&ListedSkse| {
+        game_ver.is_none_or(|v| v == e.game_version || v.starts_with(&format!("{}.", e.game_version)))
+    };
+    let is_gog_entry = |e: &&ListedSkse| e.text.to_lowercase().contains("gog");
+    let picked = listed
+        .iter()
+        .filter(fits)
+        .find(|e| is_gog_entry(e) == is_gog)
+        .or_else(|| listed.iter().find(fits))
+        .ok_or_else(|| {
+            let known: Vec<&str> = listed.iter().map(|e| e.game_version.as_str()).collect();
+            format!(
+                "skse.silverlock.org has no SKSE64 build for Skyrim {} (it lists {}). SKSE may not support this game update yet.",
+                game_ver.unwrap_or("?"),
+                known.join(", ")
+            )
+        })?;
+    let url = if picked.href.starts_with("http://") || picked.href.starts_with("https://") {
+        picked.href.clone()
+    } else {
+        format!("https://skse.silverlock.org/{}", picked.href.trim_start_matches('/'))
+    };
+    Ok(LoaderRelease {
+        tag: picked.build.clone(),
+        url,
+        size: 0,
+    })
+}
+
+impl LoaderRelease {
+    /// Some SKSE builds are only published on Nexus Mods: (game domain, mod id).
+    pub fn nexus_page(&self) -> Option<(String, u64)> {
+        let rest = self.url.split("nexusmods.com/").nth(1)?;
+        let mut segs = rest.split(['/', '?']);
+        let domain = segs.next()?.to_string();
+        if segs.next()? != "mods" {
+            return None;
+        }
+        let id = segs.next()?.parse().ok()?;
+        Some((domain, id))
+    }
+}
+
+/// Installs an SKSE archive downloaded from Nexus and records its version.
+pub fn install_skse_from_nexus_archive(
+    archive: &Path,
+    target: &ModTarget,
+    tag: &str,
+) -> Result<String, String> {
+    install_skse_from_archive(archive, target)?;
+    let _ = std::fs::write(target.dir.join(".sgl-skse-version"), tag);
+    Ok(tag.to_string())
 }
 
 fn extract_hrefs(html: &str) -> Vec<String> {
@@ -690,6 +814,63 @@ impl ArchiveKind {
     }
 }
 
+/// SKSE's own files in Data/ (lowercase, `/`-separated), written when SKSE is installed.
+const SKSE_FILES_LIST: &str = ".sgl-skse-files";
+
+/// SKSE's own Data files, which mod deploys leave alone.
+fn skse_protected_files(target: &ModTarget) -> HashSet<String> {
+    std::fs::read_to_string(target.dir.join(SKSE_FILES_LIST))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The game versions an SKSE build supports, from its runtime DLL names
+/// (`skse64_1_7_104.dll` → `1.7.104`).
+fn skse_runtime_versions(skse_root: &Path, game: Moddable) -> Vec<String> {
+    let prefix = format!(
+        "{}_",
+        game.loader_exe().trim_end_matches("_loader.exe").to_lowercase()
+    );
+    std::fs::read_dir(skse_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            let mid = n.strip_prefix(&prefix)?.strip_suffix(".dll")?;
+            (!mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit() || c == '_'))
+                .then(|| mid.replace('_', "."))
+        })
+        .collect()
+}
+
+/// Refuses an SKSE build made for another game version (Nexus hosts old builds), which
+/// would put mismatched scripts into Data/.
+fn check_skse_matches_game(skse_root: &Path, target: &ModTarget) -> Result<(), String> {
+    let Some(game_ver) = target.game_version() else {
+        return Ok(());
+    };
+    let builds = skse_runtime_versions(skse_root, target.game);
+    if builds.is_empty() {
+        return Ok(());
+    }
+    let matches = builds
+        .iter()
+        .any(|b| game_ver == *b || game_ver.starts_with(&format!("{b}.")));
+    if matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "this {} build is for Skyrim {}, but your game is {game_ver}. Use \"Install mod framework\" in the Mods tab to get the matching build.",
+            target.game.loader(),
+            builds.join(", ")
+        ))
+    }
+}
+
 /// Installs SKSE from a local `.7z`, `.zip`, or `.rar` archive into `target.dir`.
 pub fn install_skse_from_archive(archive: &Path, target: &ModTarget) -> Result<String, String> {
     if !target.game.is_skyrim() {
@@ -714,6 +895,32 @@ pub fn install_skse_from_archive(archive: &Path, target: &ModTarget) -> Result<S
         let loader_name = target.game.loader_exe();
         let skse_root = find_file_parent(&unpack, loader_name, 4)
             .ok_or_else(|| format!("archive doesn't contain {loader_name}"))?;
+        check_skse_matches_game(&skse_root, target)?;
+
+        // Remove older versioned SKSE runtime DLLs (e.g. skse64_1_5_97.dll) not in this build.
+        let runtime_prefix = format!(
+            "{}_1_",
+            loader_name.trim_end_matches("_loader.exe").to_lowercase()
+        );
+        let new_top: HashSet<String> = std::fs::read_dir(&skse_root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().to_lowercase())
+            .collect();
+        for entry in std::fs::read_dir(&target.dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let lower = entry.file_name().to_string_lossy().to_lowercase();
+                if lower.starts_with(&runtime_prefix)
+                    && lower.ends_with(".dll")
+                    && !new_top.contains(&lower)
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
 
         // Copy top-level loader executables and DLLs into the game directory.
         let entries = std::fs::read_dir(&skse_root).map_err(|e| e.to_string())?;
@@ -728,10 +935,43 @@ pub fn install_skse_from_archive(archive: &Path, target: &ModTarget) -> Result<S
                 }
             }
         }
-        // Copy Data/ (Scripts/*.pex, etc.) into game/Data/.
+        // Copy Data/ (Scripts/*.pex, etc.) into game/Data/, replacing files that differ
+        // only in letter case (an older SKSE's `Actor.pex` next to the new `actor.pex`
+        // would otherwise leave the game loading the old script).
         if let Some(data_src) = find_dir_ci(&skse_root, "Data") {
-            copy_dir(&data_src, &target.data_dir())
-                .map_err(|e| format!("couldn't copy SKSE Data scripts: {e}"))?;
+            let data_dir = target.data_dir();
+            let mut rels = Vec::new();
+            collect_relative_files(&data_src, &data_src, &mut rels)?;
+            let mut removed_dupes = 0usize;
+            for rel in &rels {
+                let dst = join_ci_path(&data_dir, rel);
+                let parent = dst.parent().unwrap_or(&data_dir).to_path_buf();
+                std::fs::create_dir_all(&parent)
+                    .map_err(|e| format!("couldn't copy SKSE Data scripts: {e}"))?;
+                let wanted = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
+                for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n.eq_ignore_ascii_case(&wanted) && e.path().is_file() {
+                        if n != wanted {
+                            removed_dupes += 1;
+                        }
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+                std::fs::copy(data_src.join(rel), parent.join(&wanted))
+                    .map_err(|e| format!("couldn't copy SKSE Data scripts: {e}"))?;
+            }
+            if removed_dupes > 0 {
+                crate::log::info(format!(
+                    "Removed {removed_dupes} old SKSE script(s) whose names differed only in case."
+                ));
+            }
+            // Remember SKSE's own Data files so mods never overwrite or remove them.
+            let list: Vec<String> = rels
+                .iter()
+                .map(|r| r.to_string_lossy().replace('\\', "/").to_lowercase())
+                .collect();
+            let _ = std::fs::write(target.dir.join(SKSE_FILES_LIST), list.join("\n"));
         }
         let file_name = archive
             .file_name()
@@ -930,21 +1170,21 @@ pub fn list_for_target(target: &ModTarget) -> Vec<ModInfo> {
     }
 }
 
-/// Collects Nexus mod IDs already installed for `target` (via Stardew `manifest.json`
-/// `UpdateKeys`, Skyrim stage folder names, and `.sgl-nexus-ids`).
-pub fn installed_nexus_ids(target: &ModTarget) -> HashSet<u64> {
+fn nexus_ids_from_mod(target: &ModTarget, m: &ModInfo) -> HashSet<u64> {
     let mut ids = HashSet::new();
-    let mods_dir = target.mods_dir();
-    if let Ok(text) = std::fs::read_to_string(mods_dir.join(".sgl-nexus-ids")) {
-        for line in text.lines() {
-            if let Ok(id) = line.trim().parse::<u64>() {
-                ids.insert(id);
-            }
+    if target.game.is_skyrim() {
+        if let Some(meta) = read_skyrim_meta(&m.folder)
+            && let Some(id) = meta.nexus_id
+        {
+            ids.insert(id);
         }
-    }
-    for m in list_for_target(target) {
-        if !target.game.is_skyrim()
-            && let Some(manifest) = read_manifest(&m.folder.join("manifest.json"))
+    } else {
+        if let Ok(text) = std::fs::read_to_string(m.folder.join(".sgl-nexus-id"))
+            && let Ok(id) = text.trim().parse::<u64>()
+        {
+            ids.insert(id);
+        }
+        if let Some(manifest) = read_manifest(&m.folder.join("manifest.json"))
             && let Some(keys) = manifest.get("UpdateKeys").and_then(|v| v.as_array())
         {
             for k in keys.iter().filter_map(|v| v.as_str()) {
@@ -957,31 +1197,182 @@ pub fn installed_nexus_ids(target: &ModTarget) -> HashSet<u64> {
                 }
             }
         }
-        if let Some(fname) = m.folder.file_name().and_then(|n| n.to_str()) {
-            for seg in fname.split('-') {
-                if seg.len() >= 2 && seg.chars().all(|c| c.is_ascii_digit())
-                    && let Ok(id) = seg.parse::<u64>()
-                {
-                    ids.insert(id);
-                }
+    }
+    if let Some(fname) = m.folder.file_name().and_then(|n| n.to_str()) {
+        for seg in fname.split('-') {
+            if seg.len() >= 2 && seg.chars().all(|c| c.is_ascii_digit())
+                && let Ok(id) = seg.parse::<u64>()
+            {
+                ids.insert(id);
             }
         }
     }
     ids
 }
 
+/// Collects Nexus mod IDs already installed for `target` (via Stardew `manifest.json`
+/// `UpdateKeys`, Skyrim stage folder names / metadata, and `.sgl-nexus-ids`).
+pub fn installed_nexus_ids(target: &ModTarget) -> HashSet<u64> {
+    let mut ids = HashSet::new();
+    let mods_dir = target.mods_dir();
+    if let Ok(text) = std::fs::read_to_string(mods_dir.join(".sgl-nexus-ids")) {
+        for line in text.lines() {
+            let id_part = line.split('\t').next().unwrap_or("").trim();
+            if let Ok(id) = id_part.parse::<u64>() {
+                ids.insert(id);
+            }
+        }
+    }
+    for m in list_for_target(target) {
+        ids.extend(nexus_ids_from_mod(target, &m));
+    }
+    ids
+}
+
 /// Records a Nexus mod ID installed for `target` so future collection loads recognize it.
 pub fn record_installed_nexus_id(target: &ModTarget, mod_id: u64) {
+    record_installed_nexus_id_for(target, mod_id, &[]);
+}
+
+/// Records a Nexus mod ID and links it to the newly installed mod name(s) so deleting
+/// that mod later clears the recorded Nexus ID cleanly.
+pub fn record_installed_nexus_id_for(target: &ModTarget, mod_id: u64, mod_names: &[String]) {
     let dir = target.mods_dir();
     let _ = std::fs::create_dir_all(&dir);
+    let mut linked_folders: Vec<String> = Vec::new();
+    if !mod_names.is_empty() {
+        for m in list_for_target(target) {
+            let folder_name = m
+                .folder
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let matches = mod_names.iter().any(|wanted| {
+                m.name.eq_ignore_ascii_case(wanted)
+                    || folder_name.eq_ignore_ascii_case(wanted)
+                    || folder_name.eq_ignore_ascii_case(&clean_folder_name(wanted))
+            });
+            if matches {
+                if target.game.is_skyrim() {
+                    if let Some(mut meta) = read_skyrim_meta(&m.folder) {
+                        meta.nexus_id = Some(mod_id);
+                        let _ = write_skyrim_meta(&m.folder, &meta);
+                    }
+                } else {
+                    let _ = std::fs::write(m.folder.join(".sgl-nexus-id"), mod_id.to_string());
+                }
+                if !folder_name.is_empty() {
+                    linked_folders.push(folder_name);
+                }
+            }
+        }
+    }
+
     let path = dir.join(".sgl-nexus-ids");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let needle = mod_id.to_string();
-    if existing.lines().any(|l| l.trim() == needle) {
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    if linked_folders.is_empty() {
+        if !lines
+            .iter()
+            .any(|l| l.split('\t').next().unwrap_or("") == needle)
+        {
+            lines.push(needle);
+            let _ = std::fs::write(&path, format!("{}\n", lines.join("\n")));
+        }
         return;
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{mod_id}");
+
+    // Drop bare `<id>` line in favor of `<id>\t<folder>` entries so removals can target it.
+    lines.retain(|l| l != &needle);
+    for folder in linked_folders {
+        let entry = format!("{mod_id}\t{folder}");
+        if !lines.iter().any(|l| l == &entry) {
+            lines.push(entry);
+        }
+    }
+    let _ = std::fs::write(&path, format!("{}\n", lines.join("\n")));
+}
+
+/// Removes a specific Nexus mod ID from `.sgl-nexus-ids` (unless a remaining mod still owns it).
+pub fn remove_nexus_id(target: &ModTarget, mod_id: u64) {
+    let path = target.mods_dir().join(".sgl-nexus-ids");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let needle = mod_id.to_string();
+    let kept: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.split('\t').next().unwrap_or("") != needle)
+        .collect();
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = std::fs::write(&path, format!("{}\n", kept.join("\n")));
+    }
+}
+
+fn remove_nexus_ids_for_mod(target: &ModTarget, m: &ModInfo) {
+    let mods_dir = target.mods_dir();
+    let path = mods_dir.join(".sgl-nexus-ids");
+    let mod_folder_name = m
+        .folder
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut ids_to_drop = nexus_ids_from_mod(target, m);
+
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    for line in existing.lines() {
+        if let Some((id_part, folder_part)) = line.trim().split_once('\t')
+            && folder_part.eq_ignore_ascii_case(&mod_folder_name)
+            && let Ok(id) = id_part.trim().parse::<u64>()
+        {
+            ids_to_drop.insert(id);
+        }
+    }
+
+    let still_owned: HashSet<u64> = list_for_target(target)
+        .into_iter()
+        .filter(|other| other.folder != m.folder)
+        .flat_map(|other| nexus_ids_from_mod(target, &other))
+        .collect();
+
+    if existing.is_empty() {
+        return;
+    }
+    let kept: Vec<String> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            let mut parts = l.splitn(2, '\t');
+            let id_ok = parts.next().and_then(|s| s.parse::<u64>().ok());
+            let folder_part = parts.next();
+            if folder_part.is_some_and(|f| f.eq_ignore_ascii_case(&mod_folder_name)) {
+                return false;
+            }
+            if let Some(id) = id_ok
+                && ids_to_drop.contains(&id)
+                && !still_owned.contains(&id)
+            {
+                return false;
+            }
+            true
+        })
+        .map(str::to_string)
+        .collect();
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = std::fs::write(&path, format!("{}\n", kept.join("\n")));
     }
 }
 
@@ -994,18 +1385,196 @@ pub fn set_enabled_for_target(target: &ModTarget, m: &ModInfo, on: bool) -> Resu
     }
 }
 
-/// Removes a mod cleanly (disables/undeploys first for Skyrim).
+/// Removes a mod cleanly (disables/undeploys first for Skyrim, strips leftover/disabled
+/// copies and cross-mod backups, updates plugins.txt, and clears recorded Nexus IDs).
 pub fn remove_for_target(target: &ModTarget, m: &ModInfo) -> Result<(), String> {
     if target.game.is_skyrim() {
+        cleanup_other_mod_backups(target, &m.folder);
         if m.enabled {
             set_skyrim_enabled(target, m, false)?;
         }
-        std::fs::remove_dir_all(&m.folder)
+        cleanup_leftover_skyrim_mod_files(target, m);
+        remove_nexus_ids_for_mod(target, m);
+        remove_dir_all_writable(&m.folder)
             .map_err(|e| format!("couldn't remove {}: {e}", m.name))?;
         Ok(())
     } else {
-        std::fs::remove_dir_all(&m.folder)
-            .map_err(|e| format!("couldn't remove {}: {e}", m.name))
+        remove_nexus_ids_for_mod(target, m);
+        remove_dir_all_writable(&m.folder)
+            .map_err(|e| format!("couldn't remove {}: {e}", m.name))?;
+        prune_empty_parents(&m.folder, &target.mods_dir());
+        Ok(())
+    }
+}
+
+/// Removes all installed mods for `target`, restoring vanilla backups and clearing
+/// staged folders, leftover SKSE plugin DLLs/behavior outputs, plugins.txt entries, and
+/// recorded Nexus IDs (keeps SKSE/SMAPI and vanilla game files).
+pub fn wipe_all_mods_for_target(target: &ModTarget) -> Result<usize, String> {
+    if target.game.is_skyrim() {
+        let stage = target.mods_dir();
+        let states = list_skyrim_states(&stage);
+        let count = states.len();
+        let data_dir = target.data_dir();
+        let protected = skse_protected_files(target);
+
+        // Identify files that existed before any staged mod deployed (vanilla backups):
+        // if a mod has a backup file whose relative path is NOT in any other mod's files/,
+        // it came from vanilla/pre-mod Data/ and should be restored.
+        let mut all_mod_files: HashSet<String> = HashSet::new();
+        for (dir, _) in &states {
+            let files_dir = dir.join("files");
+            if files_dir.is_dir() {
+                let mut rels = Vec::new();
+                if collect_relative_files(&files_dir, &files_dir, &mut rels).is_ok() {
+                    for r in rels {
+                        all_mod_files.insert(normalize_rel_ci(&r));
+                    }
+                }
+            }
+        }
+
+        let mut removed_paths: HashSet<String> = HashSet::new();
+        for (dir, meta) in &states {
+            for rel_str in &meta.deployed {
+                let norm = normalize_rel_ci(Path::new(rel_str));
+                if protected.contains(&norm) || !removed_paths.insert(norm) {
+                    continue;
+                }
+                let rel = Path::new(rel_str);
+                if let Some(dst) = find_rel_ci(&data_dir, rel) {
+                    let _ = std::fs::remove_file(&dst);
+                    prune_empty_parents(&dst, &data_dir);
+                }
+                let dis = disabled_sibling_path(&data_dir.join(rel));
+                if let Some(dis_dst) = find_rel_ci(&data_dir, dis.strip_prefix(&data_dir).unwrap_or(&dis)) {
+                    let _ = std::fs::remove_file(&dis_dst);
+                    prune_empty_parents(&dis_dst, &data_dir);
+                }
+            }
+            // Restore any genuine vanilla backup (file not provided by any staged mod).
+            let bak_dir = dir.join("backup");
+            if bak_dir.is_dir() {
+                let mut baks = Vec::new();
+                if collect_relative_files(&bak_dir, &bak_dir, &mut baks).is_ok() {
+                    for rel in baks {
+                        let norm = normalize_rel_ci(&rel);
+                        if !protected.contains(&norm) && !all_mod_files.contains(&norm) {
+                            let dst = join_ci_path(&data_dir, &rel);
+                            if let Some(parent) = dst.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::rename(bak_dir.join(&rel), &dst);
+                        }
+                    }
+                }
+            }
+            // Also sweep any leftover identical files for disabled mods.
+            if !meta.enabled {
+                let files_dir = dir.join("files");
+                let mut rels = Vec::new();
+                if files_dir.is_dir() && collect_relative_files(&files_dir, &files_dir, &mut rels).is_ok() {
+                    for rel in rels {
+                        let norm = normalize_rel_ci(&rel);
+                        if protected.contains(&norm) || !removed_paths.insert(norm) {
+                            continue;
+                        }
+                        if let Some(dst) = find_rel_ci(&data_dir, &rel)
+                            && files_identical(&files_dir.join(&rel), &dst)
+                        {
+                            let _ = std::fs::remove_file(&dst);
+                            prune_empty_parents(&dst, &data_dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        if stage.is_dir() {
+            for entry in std::fs::read_dir(&stage).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = remove_dir_all_writable(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        // Remove any remaining SKSE/Plugins DLLs/configs (untracked or .disabled) while
+        // preserving SKSE's own scripts recorded in .sgl-skse-files.
+        if let Some(plugins_dir) = skse_plugins_dir(target) {
+            for entry in std::fs::read_dir(&plugins_dir).into_iter().flatten().flatten() {
+                let p = entry.path();
+                let rel = p
+                    .strip_prefix(&data_dir)
+                    .map(normalize_rel_ci)
+                    .unwrap_or_default();
+                if !protected.contains(&rel) {
+                    if p.is_dir() {
+                        let _ = remove_dir_all_writable(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+        // Remove mod-only tool/generated folders (never vanilla Video/Strings/ShadersFX).
+        for folder in [
+            "Nemesis_Engine",
+            "Pandora_Engine",
+            "CalienteTools",
+            "fomod",
+            "BashTags",
+            "Seq",
+            "OStim",
+            "OSA",
+        ] {
+            if let Some(dir) = find_dir_ci(&data_dir, folder) {
+                let _ = remove_dir_all_writable(&dir);
+            }
+        }
+        if let Some(meshes) = find_dir_ci(&data_dir, "Meshes")
+            && let Some(actors) = find_dir_ci(&meshes, "actors")
+            && let Some(ch) = find_dir_ci(&actors, "character")
+            && let Some(behaviors) = find_dir_ci(&ch, "behaviors")
+        {
+            let _ = remove_dir_all_writable(&behaviors);
+            prune_empty_parents(&behaviors, &data_dir);
+        }
+        if let Some(scripts) = find_dir_ci(&data_dir, "Scripts") {
+            for entry in std::fs::read_dir(&scripts).into_iter().flatten().flatten() {
+                let p = entry.path();
+                let rel = p
+                    .strip_prefix(&data_dir)
+                    .map(normalize_rel_ci)
+                    .unwrap_or_default();
+                if protected.contains(&rel) {
+                    continue;
+                }
+                let lower = entry.file_name().to_string_lossy().to_lowercase();
+                if p.is_file()
+                    && (lower.starts_with("nemesis_")
+                        || lower.starts_with("fnis")
+                        || lower == "genericracecontroller.pex")
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(target.dir.join(BEHAVIORS_STAMP));
+        if target.plugins_txt_path().is_some() {
+            let current = list_skyrim_plugins(target);
+            let _ = save_skyrim_plugins(target, &current);
+        }
+        Ok(count)
+    } else {
+        let mods = list_for_target(target);
+        let count = mods.len();
+        for m in &mods {
+            remove_for_target(target, m)?;
+        }
+        let _ = std::fs::remove_file(target.mods_dir().join(".sgl-nexus-ids"));
+        Ok(count)
     }
 }
 
@@ -1448,6 +2017,34 @@ struct SkyrimModMeta {
     plugins: Vec<String>,
     #[serde(default)]
     deployed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nexus_id: Option<u64>,
+}
+
+fn read_skyrim_meta(mod_dir: &Path) -> Option<SkyrimModMeta> {
+    let text = std::fs::read_to_string(mod_dir.join(SKYRIM_META_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn list_skyrim_states(stage_root: &Path) -> Vec<(PathBuf, SkyrimModMeta)> {
+    let Ok(entries) = std::fs::read_dir(stage_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with(UNPACK) {
+            continue;
+        }
+        if let Some(meta) = read_skyrim_meta(&dir) {
+            out.push((dir, meta));
+        }
+    }
+    out
 }
 
 /// Lists staged Skyrim mods under `.sgl-skyrim-mods/`.
@@ -1537,11 +2134,15 @@ fn add_skyrim_with_fomod(
         let payload = if let Some(built) = try_build_fomod_payload(source, &fomod_tmp, fomod_choices)? {
             built
         } else {
-            find_skyrim_payload_root(source).ok_or_else(|| no_skyrim_mod_in(&file_name))?
+            find_skyrim_payload_root(source).ok_or_else(|| no_skyrim_mod_in_dir(source, &file_name, target))?
         };
         let display_name = override_name
             .map(str::to_string)
             .unwrap_or_else(|| clean_skyrim_mod_name(&file_name));
+        if let Err(e) = reject_32bit_animations(&payload, target, &file_name) {
+            let _ = std::fs::remove_dir_all(&fomod_tmp);
+            return Err(e);
+        }
         let res = place_skyrim_mod(&payload, &display_name, target).map(|a| vec![a]);
         let _ = std::fs::remove_dir_all(&fomod_tmp);
         return res;
@@ -1572,11 +2173,12 @@ fn add_skyrim_with_fomod(
         let payload = if let Some(built) = try_build_fomod_payload(&unpack, &fomod_tmp, fomod_choices)? {
             built
         } else {
-            find_skyrim_payload_root(&unpack).ok_or_else(|| no_skyrim_mod_in(&file_name))?
+            find_skyrim_payload_root(&unpack).ok_or_else(|| no_skyrim_mod_in_dir(&unpack, &file_name, target))?
         };
         let display_name = override_name
             .map(str::to_string)
             .unwrap_or_else(|| clean_skyrim_mod_name(&stem));
+        reject_32bit_animations(&payload, target, &file_name)?;
         let added = place_skyrim_mod(&payload, &display_name, target)?;
         Ok(vec![added])
     })();
@@ -1843,6 +2445,42 @@ fn xml_attr(attrs: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Like `no_skyrim_mod_in`, but says so when the mod is meant for the game folder
+/// (DLLs/EXEs next to the game's .exe, e.g. DLL loaders and ENB), which isn't a Data mod.
+fn no_skyrim_mod_in_dir(dir: &Path, name: &str, target: &ModTarget) -> String {
+    let mut root_files = Vec::new();
+    collect_root_game_files(dir, 0, &mut root_files);
+    if root_files.is_empty() {
+        return no_skyrim_mod_in(name);
+    }
+    root_files.sort();
+    root_files.dedup();
+    let shown: Vec<String> = root_files.iter().take(4).cloned().collect();
+    format!(
+        "{name} goes in the game folder next to {} (it has {}), not in Data/. SimpleGamesLinux only installs Data mods, so copy those files into {} by hand.",
+        target.game.game_exe_name(),
+        shown.join(", "),
+        target.dir.display()
+    )
+}
+
+/// .dll / .exe files outside an SKSE plugins folder (up to two folders deep).
+fn collect_root_game_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        let lower = name.to_lowercase();
+        if p.is_dir() {
+            if depth < 2 && lower != "skse" && lower != "plugins" && lower != "fomod" {
+                collect_root_game_files(&p, depth + 1, out);
+            }
+        } else if lower.ends_with(".dll") || lower.ends_with(".exe") {
+            out.push(name);
+        }
+    }
+}
+
 fn no_skyrim_mod_in(name: &str) -> String {
     format!(
         "No Skyrim mod files found in {name} (expected a Data/ folder, .esp/.esm/.esl/.bsa files, or Meshes/Textures/Scripts/SKSE)."
@@ -1863,12 +2501,16 @@ fn place_skyrim_mod(
         .into_iter()
         .find(|m| m.unique_id.eq_ignore_ascii_case(&folder_name) || m.name == display_name);
     let was_off = existing.as_ref().is_some_and(|m| !m.enabled);
+    let old_nexus_id = existing
+        .as_ref()
+        .and_then(|old| read_skyrim_meta(&old.folder))
+        .and_then(|meta| meta.nexus_id);
     if let Some(old) = existing {
+        cleanup_other_mod_backups(target, &old.folder);
         if old.enabled {
             set_skyrim_enabled(target, &old, false)?;
         }
-        std::fs::remove_dir_all(&old.folder)
-            .map_err(|e| format!("can't replace {}: {e}", old.name))?;
+        let _ = remove_dir_all_writable(&old.folder);
     }
 
     let files_dir = mod_dir.join("files");
@@ -1881,6 +2523,7 @@ fn place_skyrim_mod(
         enabled: false,
         plugins: plugins.clone(),
         deployed: Vec::new(),
+        nexus_id: old_nexus_id,
     };
     write_skyrim_meta(&mod_dir, &meta)?;
 
@@ -1919,11 +2562,21 @@ pub fn set_skyrim_enabled(target: &ModTarget, m: &ModInfo, on: bool) -> Result<(
     let files_dir = m.folder.join("files");
     let backup_dir = m.folder.join("backup");
 
+    let protected = skse_protected_files(target);
+    let is_protected = |rel: &Path| {
+        protected.contains(&rel.to_string_lossy().replace('\\', "/").to_lowercase())
+    };
+
     if on {
         let mut rels = Vec::new();
         collect_relative_files(&files_dir, &files_dir, &mut rels)?;
         let mut deployed = Vec::with_capacity(rels.len());
+        let mut kept_skse = 0usize;
         for rel in rels {
+            if is_protected(&rel) {
+                kept_skse += 1;
+                continue;
+            }
             let src = files_dir.join(&rel);
             let dst = join_ci_path(&data_dir, &rel);
             let actual_rel = dst.strip_prefix(&data_dir).unwrap_or(&rel).to_path_buf();
@@ -1941,6 +2594,12 @@ pub fn set_skyrim_enabled(target: &ModTarget, m: &ModInfo, on: bool) -> Result<(
                 .map_err(|e| format!("couldn't deploy {}: {e}", rel.display()))?;
             deployed.push(actual_rel.to_string_lossy().to_string());
         }
+        if kept_skse > 0 {
+            crate::log::warn(format!(
+                "{}: skipped {kept_skse} file(s) that would have replaced SKSE's own scripts.",
+                m.name
+            ));
+        }
         meta.deployed = deployed;
         meta.enabled = true;
         write_skyrim_meta(&m.folder, &meta)?;
@@ -1948,40 +2607,221 @@ pub fn set_skyrim_enabled(target: &ModTarget, m: &ModInfo, on: bool) -> Result<(
             let _ = set_skyrim_plugin_enabled(target, plugin, true);
         }
     } else {
+        let other_mods = list_skyrim_states(&target.mods_dir());
         for rel_str in &meta.deployed {
             let rel = Path::new(rel_str);
-            let dst = data_dir.join(rel);
+            // Installed over by SKSE since: leave SKSE's file in place.
+            if is_protected(rel) {
+                continue;
+            }
+            let norm = normalize_rel_ci(rel);
+            let overwritten_by_other = other_mods.iter().any(|(odir, ometa)| {
+                ometa.enabled
+                    && *odir != m.folder
+                    && find_rel_ci(&odir.join("backup"), rel).is_some()
+            });
+            if overwritten_by_other {
+                continue;
+            }
+            let dst = find_rel_ci(&data_dir, rel).unwrap_or_else(|| data_dir.join(rel));
             if dst.is_file() {
                 let _ = std::fs::remove_file(&dst);
             }
-            let bak = backup_dir.join(rel);
+            let disabled_dst = disabled_sibling_path(&dst);
+            let still_owned = other_mods.iter().find(|(odir, ometa)| {
+                ometa.enabled
+                    && *odir != m.folder
+                    && find_rel_ci(&odir.join("files"), rel).is_some()
+            });
+            if still_owned.is_none() && disabled_dst.is_file() {
+                let _ = std::fs::remove_file(&disabled_dst);
+            }
+            let bak = find_rel_ci(&backup_dir, rel).unwrap_or_else(|| backup_dir.join(rel));
             if bak.is_file() {
                 if let Some(parent) = dst.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::rename(&bak, &dst);
+            } else if let Some((odir, _)) = still_owned
+                && let Some(other_src) = find_rel_ci(&odir.join("files"), rel)
+            {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&other_src, &dst);
             }
             prune_empty_parents(&dst, &data_dir);
+            let _ = norm;
         }
-        let _ = std::fs::remove_dir_all(&backup_dir);
+        let _ = remove_dir_all_writable(&backup_dir);
         meta.deployed.clear();
         meta.enabled = false;
         write_skyrim_meta(&m.folder, &meta)?;
 
-        // Disable plugins unless another still-enabled mod owns the same plugin filename.
-        let still_provided: HashSet<String> = list_skyrim(&target.mods_dir())
-            .into_iter()
-            .filter(|other| other.enabled && other.folder != m.folder)
-            .flat_map(|other| other.plugins)
-            .map(|p| p.to_lowercase())
-            .collect();
-        for plugin in &meta.plugins {
-            if !still_provided.contains(&plugin.to_lowercase()) {
-                let _ = set_skyrim_plugin_enabled(target, plugin, false);
-            }
+        // Sync plugins.txt now that removed plugins are no longer in Data/ (or keep
+        // plugins still provided by another active mod).
+        if !meta.plugins.is_empty() && target.plugins_txt_path().is_some() {
+            let current = list_skyrim_plugins(target);
+            let _ = save_skyrim_plugins(target, &current);
         }
     }
     Ok(())
+}
+
+fn normalize_rel_ci(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn find_rel_ci(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let direct = base.join(rel);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let wanted = comp.as_os_str().to_string_lossy();
+        let next = std::fs::read_dir(&cur)
+            .ok()?
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted))?
+            .path();
+        cur = next;
+    }
+    cur.is_file().then_some(cur)
+}
+
+fn disabled_sibling_path(p: &Path) -> PathBuf {
+    let mut os = p.as_os_str().to_os_string();
+    os.push(".disabled");
+    PathBuf::from(os)
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(ba), Ok(bb)) => ba == bb,
+        _ => false,
+    }
+}
+
+/// Ensures removing `deleted_mod` never leaves its files inside another mod's `backup/`
+/// folder (which would otherwise resurrect deleted files when that other mod is turned off).
+fn cleanup_other_mod_backups(target: &ModTarget, deleted_mod: &Path) {
+    let deleted_files = deleted_mod.join("files");
+    let deleted_backup = deleted_mod.join("backup");
+    let mods = list_skyrim_states(&target.mods_dir());
+    for (other_dir, _) in &mods {
+        if *other_dir == deleted_mod {
+            continue;
+        }
+        let other_backup = other_dir.join("backup");
+        if !other_backup.is_dir() {
+            continue;
+        }
+        let mut rels = Vec::new();
+        if collect_relative_files(&other_backup, &other_backup, &mut rels).is_err() {
+            continue;
+        }
+        for rel in rels {
+            if find_rel_ci(&deleted_files, &rel).is_none() {
+                continue;
+            }
+            let other_bak_file = other_backup.join(&rel);
+            if let Some(del_bak) = find_rel_ci(&deleted_backup, &rel) {
+                let _ = std::fs::copy(&del_bak, &other_bak_file);
+            } else if let Some(replacement) = mods.iter().find_map(|(cdir, cmeta)| {
+                (cmeta.enabled && *cdir != deleted_mod && *cdir != *other_dir)
+                    .then(|| find_rel_ci(&cdir.join("files"), &rel))
+                    .flatten()
+            }) {
+                let _ = std::fs::copy(&replacement, &other_bak_file);
+            } else {
+                let _ = std::fs::remove_file(&other_bak_file);
+                prune_empty_parents(&other_bak_file, &other_backup);
+            }
+        }
+    }
+}
+
+/// Removes any leftover files in `Data/` (or `.disabled` copies) left behind by a deleted
+/// Skyrim mod (for example when disabled or from stale metadata).
+fn cleanup_leftover_skyrim_mod_files(target: &ModTarget, m: &ModInfo) {
+    let files_dir = m.folder.join("files");
+    if !files_dir.is_dir() {
+        return;
+    }
+    let mut rels = Vec::new();
+    if collect_relative_files(&files_dir, &files_dir, &mut rels).is_err() {
+        return;
+    }
+    let data_dir = target.data_dir();
+    let protected = skse_protected_files(target);
+    let other_mods = list_skyrim_states(&target.mods_dir());
+    let mut touched_plugins = false;
+    for rel in rels {
+        if protected.contains(&normalize_rel_ci(&rel)) {
+            continue;
+        }
+        let still_owned = other_mods.iter().any(|(odir, ometa)| {
+            ometa.enabled
+                && *odir != m.folder
+                && find_rel_ci(&odir.join("files"), &rel).is_some()
+        });
+        if still_owned {
+            continue;
+        }
+        let mod_file = files_dir.join(&rel);
+        if let Some(dst) = find_rel_ci(&data_dir, &rel)
+            && files_identical(&mod_file, &dst)
+        {
+            if rel.parent().is_none_or(|p| p.as_os_str().is_empty())
+                && is_plugin_file(&rel.to_string_lossy())
+            {
+                touched_plugins = true;
+            }
+            let _ = std::fs::remove_file(&dst);
+            prune_empty_parents(&dst, &data_dir);
+        }
+        let disabled_rel = disabled_sibling_path(&rel);
+        if let Some(dis_dst) = find_rel_ci(&data_dir, &disabled_rel) {
+            let _ = std::fs::remove_file(&dis_dst);
+            prune_empty_parents(&dis_dst, &data_dir);
+        }
+    }
+    if touched_plugins && target.plugins_txt_path().is_some() {
+        let current = list_skyrim_plugins(target);
+        let _ = save_skyrim_plugins(target, &current);
+    }
+}
+
+fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            fn make_writable(p: &Path) {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(p, perms);
+                    }
+                }
+                if p.is_dir() {
+                    for entry in std::fs::read_dir(p).into_iter().flatten().flatten() {
+                        make_writable(&entry.path());
+                    }
+                }
+            }
+            make_writable(dir);
+            std::fs::remove_dir_all(dir)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn write_skyrim_meta(mod_dir: &Path, meta: &SkyrimModMeta) -> Result<(), String> {
@@ -2166,6 +3006,7 @@ const BASE_SKYRIM_PLUGINS: &[&str] = &[
     "hearthfires.esm",
     "dragonborn.esm",
     "skyrimvr.esm",
+    "_resourcepack.esl",
 ];
 
 fn is_base_plugin(name: &str) -> bool {
@@ -2336,6 +3177,18 @@ fn find_file_parent(dir: &Path, filename: &str, depth: usize) -> Option<PathBuf>
     None
 }
 
+fn find_file_ci(parent: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        })
+}
+
 fn find_dir_ci(parent: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(parent)
         .ok()?
@@ -2372,6 +3225,412 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+
+// ---------- Skyrim health checks (SKSE plugins, Address Library, animations) ----------
+
+/// An SKSE plugin that didn't load at the last game start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SksePluginIssue {
+    pub file: String,
+    pub name: String,
+    /// What SKSE said.
+    pub reason: String,
+    /// What to do about it, in plain words.
+    pub hint: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SkseReport {
+    pub log: PathBuf,
+    /// When the game last started (the log's time).
+    pub when: Option<std::time::SystemTime>,
+    pub runtime: Option<String>,
+    pub loaded: Vec<String>,
+    /// Issues whose DLLs are still active in `Data/SKSE/Plugins/`.
+    pub issues: Vec<SksePluginIssue>,
+    /// Issues from the log whose DLLs were already removed/disabled since last game start.
+    pub resolved_since_run: usize,
+}
+
+/// SKSE's log from the last game start, inside the game's prefix.
+pub fn skse_log_path(target: &ModTarget) -> Option<PathBuf> {
+    let log_name = match target.game {
+        Moddable::SkyrimSE => "skse64.log",
+        Moddable::SkyrimLE => "skse.log",
+        Moddable::SkyrimVR => "sksevr.log",
+        Moddable::StardewValley => return None,
+    };
+    let users = target.prefix.as_ref()?.join("drive_c/users");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for user in std::fs::read_dir(users).ok()?.flatten() {
+        let my_games = user.path().join("Documents/My Games");
+        for game in std::fs::read_dir(&my_games).into_iter().flatten().flatten() {
+            let log = game.path().join("SKSE").join(log_name);
+            if let Ok(t) = std::fs::metadata(&log).and_then(|m| m.modified())
+                && best.as_ref().is_none_or(|(bt, _)| t > *bt)
+            {
+                best = Some((t, log));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub fn skse_plugins_dir(target: &ModTarget) -> Option<PathBuf> {
+    find_dir_ci(&target.data_dir(), "SKSE").and_then(|d| find_dir_ci(&d, "Plugins"))
+}
+
+pub fn read_skse_report(target: &ModTarget) -> Option<SkseReport> {
+    let log = skse_log_path(target)?;
+    let text = std::fs::read(&log).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let when = std::fs::metadata(&log).and_then(|m| m.modified()).ok();
+    let game_ver = target.game_version();
+    let (runtime, loaded, raw_issues) = parse_skse_log(&text, game_ver.as_deref());
+    let addrlib_ok = address_library_ok(target);
+    let game_label = game_ver
+        .as_deref()
+        .map(|v| v.trim_end_matches(".0").to_string())
+        .unwrap_or_else(|| "this game version".into());
+    let plugins_dir = skse_plugins_dir(target);
+
+    let mut issues = Vec::new();
+    let mut resolved_since_run = 0usize;
+    for mut issue in raw_issues {
+        let still_active = plugins_dir
+            .as_ref()
+            .and_then(|dir| find_file_ci(dir, &issue.file))
+            .is_some();
+        if !still_active {
+            resolved_since_run += 1;
+            continue;
+        }
+        if addrlib_ok == Some(true) && issue.reason.to_lowercase().contains("address library") {
+            issue.hint = format!(
+                "Needs a build recompiled for Skyrim {game_label} (Address Library is already up to date)."
+            );
+        }
+        issues.push(issue);
+    }
+
+    Some(SkseReport {
+        log,
+        when,
+        runtime,
+        loaded,
+        issues,
+        resolved_since_run,
+    })
+}
+
+/// Active staged mods that deployed `SKSE/Plugins/<dll_file>` (case-insensitive).
+pub fn mods_owning_skse_plugin(target: &ModTarget, dll_file: &str) -> Vec<ModInfo> {
+    if !target.game.is_skyrim() {
+        return Vec::new();
+    }
+    let needle = format!("skse/plugins/{}", dll_file.to_lowercase());
+    list_skyrim(&target.mods_dir())
+        .into_iter()
+        .filter(|m| m.enabled)
+        .filter(|m| {
+            let in_meta = read_skyrim_meta(&m.folder).is_some_and(|meta| {
+                meta.deployed
+                    .iter()
+                    .any(|p| p.replace('\\', "/").to_lowercase() == needle)
+            });
+            in_meta
+                || find_rel_ci(&m.folder.join("files"), Path::new(&needle)).is_some()
+        })
+        .collect()
+}
+
+/// Renames `Data/SKSE/Plugins/<dll_file>` to `<dll_file>.disabled` so SKSE stops
+/// trying to load an incompatible DLL on startup.
+pub fn disable_skse_plugin_dll(target: &ModTarget, dll_file: &str) -> Result<(), String> {
+    let Some(dir) = skse_plugins_dir(target) else {
+        return Ok(());
+    };
+    let Some(path) = find_file_ci(&dir, dll_file) else {
+        return Ok(());
+    };
+    let dest = disabled_sibling_path(&path);
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&path, &dest)
+        .map_err(|e| format!("couldn't disable {dll_file}: {e}"))
+}
+
+fn parse_skse_log(
+    text: &str,
+    game_ver: Option<&str>,
+) -> (Option<String>, Vec<String>, Vec<SksePluginIssue>) {
+    let game = game_ver
+        .map(|v| v.trim_end_matches(".0").to_string())
+        .unwrap_or_else(|| "this game version".into());
+    let mut runtime = None;
+    let mut loaded = Vec::new();
+    let mut issues: Vec<SksePluginIssue> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("SKSE64 runtime: initialize (version = ")
+            .or_else(|| line.strip_prefix("SKSE runtime: initialize (version = "))
+            .or_else(|| line.strip_prefix("SKSEVR runtime: initialize (version = "))
+        {
+            runtime = rest.split_whitespace().next().map(str::to_string);
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("plugin ") else { continue };
+        let Some((file, after)) = rest.split_once(" (") else { continue };
+        let file = file.trim().to_string();
+        // "(00000001 Bug Fixes SSE 0000000A) disabled, reason 0 (handle 0)"
+        let (inner, tail) = after.split_once(')').unwrap_or((after, ""));
+        let mut words: Vec<&str> = inner.split_whitespace().collect();
+        if words.len() >= 2 {
+            words.remove(0);
+            words.pop();
+        }
+        let name = if words.is_empty() { file.clone() } else { words.join(" ") };
+        let tail = tail.trim().trim_start_matches(',').trim();
+        if tail.starts_with("loaded correctly") {
+            loaded.push(name);
+            continue;
+        }
+        let trimmed_handle = if let Some(pos) = tail.rfind("(handle ")
+            && tail[pos..].ends_with(')')
+        {
+            tail[..pos].trim()
+        } else {
+            tail
+        };
+        let reason = trimmed_handle
+            .trim_start_matches("disabled,")
+            .trim()
+            .trim_end_matches(" 0")
+            .trim()
+            .to_string();
+        if reason.is_empty() {
+            continue;
+        }
+        let r = reason.to_lowercase();
+        let hint = if r.contains("address library") {
+            format!("Needs Address Library for Skyrim {game}. If it's already up to date, this plugin needs an update for {game}.")
+        } else if r.contains("incompatible with current version") {
+            format!("Not updated for Skyrim {game} yet. Look for a newer version on its mod page, or turn the mod off for now.")
+        } else if r.contains("no version data") {
+            "Built for old Skyrim SE (1.5.97). Install the Anniversary Edition (AE / NG) version of this mod.".into()
+        } else if r.contains("fatal error") {
+            format!("Fatal error while loading on Skyrim {game}. This plugin is incompatible — turn the mod off or disable the DLL.")
+        } else if r.contains("couldn't load") || r.contains("failed") {
+            "Couldn't be loaded: a file it needs is probably missing (check the mod's requirements).".into()
+        } else {
+            "Didn't load. Check the mod page for a version that matches your game.".into()
+        };
+        if !issues.iter().any(|i| i.file.eq_ignore_ascii_case(&file)) {
+            issues.push(SksePluginIssue {
+                file,
+                name,
+                reason,
+                hint,
+            });
+        }
+    }
+    (runtime, loaded, issues)
+}
+
+/// Havok `.hkx` files start with a packfile header whose layout byte says the pointer size:
+/// 4 for old Skyrim (LE, 32-bit), 8 for Skyrim SE/AE/VR. LE files break SE: characters
+/// freeze or T-pose.
+fn hkx_is_32bit(path: &Path) -> bool {
+    let mut head = [0u8; 0x14];
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    head[..8] == [0x57, 0xE0, 0xE0, 0x57, 0x10, 0xC0, 0xC0, 0x10] && head[0x10] == 4
+}
+
+/// 32-bit `.hkx` files under `dir` (paths relative to it).
+fn find_32bit_hkx(dir: &Path) -> Vec<PathBuf> {
+    let mut rels = Vec::new();
+    let _ = collect_relative_files(dir, dir, &mut rels);
+    rels.into_iter()
+        .filter(|r| r.extension().is_some_and(|e| e.eq_ignore_ascii_case("hkx")))
+        // Only what the game loads: tools such as Nemesis keep LE templates elsewhere.
+        .filter(|r| {
+            r.components()
+                .next()
+                .is_some_and(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("meshes"))
+        })
+        .filter(|r| hkx_is_32bit(&dir.join(r)))
+        .collect()
+}
+
+fn reject_32bit_animations(payload: &Path, target: &ModTarget, file_name: &str) -> Result<(), String> {
+    if target.game == Moddable::SkyrimLE {
+        return Ok(());
+    }
+    let bad = find_32bit_hkx(payload);
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<String> = bad
+        .iter()
+        .take(3)
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
+        .collect();
+    Err(format!(
+        "{file_name} is made for the old Skyrim (Legendary Edition): {} of its animation files ({}{}) are 32-bit, and {} can't use them — characters freeze or T-pose. Get the Special Edition version of this mod (nexusmods.com/skyrimspecialedition) instead.",
+        bad.len(),
+        shown.join(", "),
+        if bad.len() > 3 { ", …" } else { "" },
+        target.game.edition_label()
+    ))
+}
+
+/// Installed, turned-on mods carrying 32-bit (Skyrim LE) animation files:
+/// (mod folder, mod name, how many files).
+pub fn mods_with_32bit_animations(target: &ModTarget) -> Vec<(PathBuf, String, usize)> {
+    if !target.game.is_skyrim() || target.game == Moddable::SkyrimLE {
+        return Vec::new();
+    }
+    list_skyrim(&target.mods_dir())
+        .into_iter()
+        .filter(|m| m.enabled)
+        .filter_map(|m| {
+            let n = find_32bit_hkx(&m.folder.join("files")).len();
+            (n > 0).then_some((m.folder, m.name, n))
+        })
+        .collect()
+}
+
+/// Is there an Address Library database for this game version? None when it can't tell
+/// (no SKSE / unknown version).
+pub fn address_library_ok(target: &ModTarget) -> Option<bool> {
+    if !target.game.is_skyrim() || target.loader_version().is_none() {
+        return None;
+    }
+    let raw_ver = target.game_version()?;
+    let ver = raw_ver.replace('.', "-");
+    let ver4 = if raw_ver.split('.').count() == 3 {
+        format!("{ver}-0")
+    } else {
+        ver.clone()
+    };
+    let Some(plugins) = skse_plugins_dir(target) else {
+        return Some(false);
+    };
+    let wanted = [
+        format!("versionlib-{ver}.bin"),
+        format!("version-{ver}.bin"),
+        format!("versionlib-{ver4}.bin"),
+        format!("version-{ver4}.bin"),
+    ];
+    Some(std::fs::read_dir(plugins).into_iter().flatten().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        wanted.iter().any(|w| *w == n)
+    }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorTool {
+    Pandora,
+    Nemesis,
+    Fnis,
+}
+
+impl BehaviorTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            BehaviorTool::Pandora => "Pandora",
+            BehaviorTool::Nemesis => "Nemesis",
+            BehaviorTool::Fnis => "FNIS",
+        }
+    }
+}
+
+/// Animation (behavior) generator state for a Skyrim install.
+#[derive(Clone, Debug)]
+pub struct BehaviorState {
+    /// The generator to run, and its .exe.
+    pub tool: Option<(BehaviorTool, PathBuf)>,
+    /// Every generator found (more than one usually means conflicts).
+    pub found: Vec<BehaviorTool>,
+    /// Mods changed since the generator last ran here (or it never ran).
+    pub needs_run: bool,
+    pub last_run: Option<u64>,
+}
+
+const BEHAVIORS_STAMP: &str = ".sgl-behaviors-generated";
+
+fn find_behavior_tools(data: &Path) -> Vec<(BehaviorTool, PathBuf)> {
+    let mut out = Vec::new();
+    for (tool, exe) in [
+        (BehaviorTool::Pandora, "Pandora Behaviour Engine+.exe"),
+        (BehaviorTool::Pandora, "Pandora Behaviour Engine.exe"),
+        (BehaviorTool::Nemesis, "Nemesis Unlimited Behavior Engine.exe"),
+        (BehaviorTool::Fnis, "GenerateFNISforUsers.exe"),
+    ] {
+        if out.iter().any(|(t, _)| *t == tool) {
+            continue;
+        }
+        if let Some(dir) = find_file_parent(data, exe, 3) {
+            out.push((tool, dir.join(exe)));
+        }
+    }
+    out
+}
+
+pub fn behavior_state(target: &ModTarget) -> BehaviorState {
+    let found = find_behavior_tools(&target.data_dir());
+    let last_run = std::fs::read_to_string(target.dir.join(BEHAVIORS_STAMP))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    // Latest change to any staged mod (installed, turned on or off).
+    let latest_change = std::fs::read_dir(target.mods_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::metadata(e.path().join(SKYRIM_META_FILE)).ok())
+        .filter_map(|m| m.modified().ok())
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .max();
+    let needs_run = !found.is_empty()
+        && match (last_run, latest_change) {
+            (None, _) => true,
+            (Some(run), Some(change)) => change > run,
+            (Some(_), None) => false,
+        };
+    BehaviorState {
+        tool: found.first().cloned(),
+        found: found.iter().map(|(t, _)| *t).collect(),
+        needs_run,
+        last_run,
+    }
+}
+
+/// The generated master behavior file; a generator run rewrites it.
+pub fn master_behavior_file(target: &ModTarget) -> Option<PathBuf> {
+    let meshes = find_dir_ci(&target.data_dir(), "Meshes")?;
+    let actors = find_dir_ci(&meshes, "actors")?;
+    let character = find_dir_ci(&actors, "character")?;
+    let behaviors = find_dir_ci(&character, "behaviors")?;
+    std::fs::read_dir(&behaviors)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("0_master.hkx"))
+        .map(|e| e.path())
+}
+
+pub fn record_behaviors_generated(target: &ModTarget) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(target.dir.join(BEHAVIORS_STAMP), now.to_string());
 }
 
 #[cfg(test)]
@@ -2708,6 +3967,367 @@ mod tests {
         assert_eq!(target.modded_exe(), Some(game_dir.join("skse64_loader.exe")));
 
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn skse_install_replaces_case_duplicates_and_mods_cannot_overwrite_it() {
+        let d = tmp("skse-case");
+        let game_dir = d.join("SkyrimSE");
+        std::fs::create_dir_all(game_dir.join("Data/Scripts")).unwrap();
+        std::fs::write(game_dir.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(game_dir.join("Data/Skyrim.esm"), b"esm").unwrap();
+        // Left behind by an older SKSE with different capitalisation.
+        std::fs::write(game_dir.join("Data/Scripts/Actor.pex"), b"old").unwrap();
+        std::fs::write(game_dir.join("Data/Scripts/SKSE.pex"), b"old").unwrap();
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: game_dir.clone(),
+            platform: Platform::Windows,
+            via_steam: false,
+            prefix: None,
+        };
+        let skse_zip = d.join("skse64_2_02_06.zip");
+        std::fs::write(
+            &skse_zip,
+            zip_of(&[
+                ("skse64_2_02_06/skse64_loader.exe", b"loader"),
+                ("skse64_2_02_06/skse64_1_6_1170.dll", b"dll"),
+                ("skse64_2_02_06/Data/Scripts/actor.pex", b"new"),
+                ("skse64_2_02_06/Data/Scripts/skse.pex", b"new"),
+            ]),
+        )
+        .unwrap();
+        install_skse_from_archive(&skse_zip, &target).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(game_dir.join("Data/Scripts"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["actor.pex", "skse.pex"]);
+        assert_eq!(std::fs::read(game_dir.join("Data/Scripts/skse.pex")).unwrap(), b"new");
+        assert_eq!(
+            skse_runtime_versions(&game_dir, Moddable::SkyrimSE),
+            vec!["1.6.1170".to_string()]
+        );
+
+        // A mod that bundles old SKSE scripts can't replace them, and turning it off
+        // doesn't delete them.
+        let mod_zip = d.join("OldMod.zip");
+        std::fs::write(
+            &mod_zip,
+            zip_of(&[
+                ("OldMod.esp", b"esp"),
+                ("Scripts/SKSE.pex", b"bundled-old"),
+                ("Scripts/OldMod.pex", b"mine"),
+            ]),
+        )
+        .unwrap();
+        add_for_target(&mod_zip, &target).unwrap();
+        let data = game_dir.join("Data");
+        assert_eq!(std::fs::read(data.join("Scripts/skse.pex")).unwrap(), b"new");
+        assert!(!data.join("Scripts/SKSE.pex").exists());
+        assert!(data.join("Scripts/OldMod.pex").is_file());
+        let m = list_skyrim(&target.mods_dir()).into_iter().next().unwrap();
+        set_skyrim_enabled(&target, &m, false).unwrap();
+        assert_eq!(std::fs::read(data.join("Scripts/skse.pex")).unwrap(), b"new");
+        assert!(!data.join("Scripts/OldMod.pex").exists());
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn picks_skse_build_for_the_game_version() {
+        let html = r#"
+      <p class="topic"><b>Downloads</b></p>
+      <p>Current Anniversary Edition build 2.3.1 (game version 1.7.104):
+         <a href="https://www.nexusmods.com/skyrimspecialedition/mods/30379?tab=files">Nexus</a>
+      </p>
+	  <p>Current GOG Anniversary Edition build 2.2.6 (game version 1.6.1179):
+         <a href="https://skse.silverlock.org/beta/skse64_2_02_06_gog.7z">Download 7z File</a>
+      </p>
+      <p>Current Special Edition build 2.0.20 (game version 1.5.97):
+         <a href="https://skse.silverlock.org/beta/skse64_2_00_20.7z">Download 7z File</a>
+      </p>
+      <p>Current classic build 1.7.3: <a href="beta/skse_1_07_03_installer.exe">Download installer</a></p>
+      <p>Current VR build 2.0.12 (game version 1.4.15): <a href="https://skse.silverlock.org/beta/sksevr_2_00_12.7z">Download 7z File</a></p>
+        "#;
+        let ae = pick_skse_from_html(html, Moddable::SkyrimSE, Some("1.7.104.0"), false).unwrap();
+        assert_eq!(ae.tag, "2.3.1");
+        assert_eq!(ae.nexus_page(), Some(("skyrimspecialedition".into(), 30379)));
+        let gog = pick_skse_from_html(html, Moddable::SkyrimSE, Some("1.6.1179.0"), true).unwrap();
+        assert_eq!(gog.url, "https://skse.silverlock.org/beta/skse64_2_02_06_gog.7z");
+        assert_eq!(gog.nexus_page(), None);
+        let se = pick_skse_from_html(html, Moddable::SkyrimSE, Some("1.5.97.0"), false).unwrap();
+        assert_eq!(se.url, "https://skse.silverlock.org/beta/skse64_2_00_20.7z");
+        let err = pick_skse_from_html(html, Moddable::SkyrimSE, Some("1.8.1.0"), false).unwrap_err();
+        assert!(err.contains("no SKSE64 build for Skyrim 1.8.1.0"), "{err}");
+        // Unknown game version: the first (current) build.
+        assert_eq!(pick_skse_from_html(html, Moddable::SkyrimSE, None, false).unwrap().tag, "2.3.1");
+    }
+
+    #[test]
+    fn refuses_skyrim_le_animation_mods_on_se() {
+        let d = tmp("le-hkx");
+        let game_dir = d.join("SkyrimSE");
+        std::fs::create_dir_all(game_dir.join("Data")).unwrap();
+        std::fs::write(game_dir.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(game_dir.join("Data/Skyrim.esm"), b"esm").unwrap();
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: game_dir.clone(),
+            platform: Platform::Windows,
+            via_steam: false,
+            prefix: None,
+        };
+        let header = |ptr: u8| {
+            let mut h = vec![0x57, 0xE0, 0xE0, 0x57, 0x10, 0xC0, 0xC0, 0x10, 0, 0, 0, 0, 8, 0, 0, 0];
+            h.extend([ptr, 1, 0, 1, 3, 0, 0, 0]);
+            h
+        };
+        let le = header(4);
+        let se = header(8);
+        let le_zip = d.join("OldBehaviors.zip");
+        std::fs::write(
+            &le_zip,
+            zip_of(&[("meshes/actors/character/defaultmale.hkx", &le)]),
+        )
+        .unwrap();
+        let err = add_for_target(&le_zip, &target).unwrap_err();
+        assert!(err.contains("Legendary Edition"), "{err}");
+        assert!(list_skyrim(&target.mods_dir()).is_empty());
+
+        let se_zip = d.join("NewBehaviors.zip");
+        std::fs::write(
+            &se_zip,
+            zip_of(&[("meshes/actors/character/defaultmale.hkx", &se)]),
+        )
+        .unwrap();
+        add_for_target(&se_zip, &target).unwrap();
+        assert!(mods_with_32bit_animations(&target).is_empty());
+        // An LE template inside a tool's own folder isn't loaded by the game: allowed.
+        let tool_zip = d.join("Tool.zip");
+        std::fs::write(
+            &tool_zip,
+            zip_of(&[
+                ("Nemesis_Engine/cached_behaviors/0_master.hkx", &le),
+                ("meshes/actors/character/behaviors/x.hkx", &se),
+            ]),
+        )
+        .unwrap();
+        add_for_target(&tool_zip, &target).unwrap();
+        assert!(mods_with_32bit_animations(&target).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn reads_skse_plugin_problems() {
+        let log = "SKSE64 runtime: initialize (version = 2.3.1 01070680 01DD893B7B67EB3A, os = 6.2 (9200))
+checking plugin BugFixesSSE.dll
+plugin BugFixesSSE.dll (00000001 Bug Fixes SSE 0000000A) disabled, address library needs to be updated 0 (handle 0)
+checking plugin cbp.dll
+plugin cbp.dll (00000000  00000000) no version data 0 (handle 0)
+plugin skee64.dll (00000001 skee 00000001) disabled, incompatible with current version of the game 0 (handle 0)
+plugin AchievementsModsEnablerLoader.dll (00000001 Achievements Mods Enabler Loader 00000001) loaded correctly (handle 1)
+";
+        let (runtime, loaded, issues) = parse_skse_log(log, Some("1.7.104.0"));
+        assert_eq!(runtime.as_deref(), Some("2.3.1"));
+        assert_eq!(loaded, vec!["Achievements Mods Enabler Loader"]);
+        assert_eq!(issues.len(), 3);
+        assert_eq!(issues[0].name, "Bug Fixes SSE");
+        assert!(issues[0].hint.contains("Address Library for Skyrim 1.7.104"));
+        assert_eq!(issues[1].file, "cbp.dll");
+        assert!(issues[1].hint.contains("1.5.97"));
+        assert_eq!(issues[2].name, "skee");
+        assert!(issues[2].hint.contains("Not updated for Skyrim 1.7.104"));
+    }
+
+    #[test]
+    fn removing_skyrim_mod_cleans_data_backups_plugins_txt_and_nexus_ids() {
+        let d = tmp("remove-skyrim-clean");
+        let game_dir = d.join("SkyrimSE");
+        let pfx = d.join("pfx");
+        let plugins_dir = pfx.join("drive_c/users/steamuser/AppData/Local/Skyrim Special Edition");
+        std::fs::create_dir_all(game_dir.join("Data/SKSE/Plugins")).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(game_dir.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(game_dir.join("Data/Skyrim.esm"), b"esm").unwrap();
+        // Capitalized Plugins.txt as created by Proton/Wine.
+        let plugins_txt = plugins_dir.join("Plugins.txt");
+        std::fs::write(&plugins_txt, "*ModA.esp\r\n").unwrap();
+
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: game_dir.clone(),
+            platform: Platform::Windows,
+            via_steam: true,
+            prefix: Some(pfx.clone()),
+        };
+        assert_eq!(target.plugins_txt_path().as_deref(), Some(plugins_txt.as_path()));
+
+        let zip_a = d.join("ModA.zip");
+        std::fs::write(
+            &zip_a,
+            zip_of(&[
+                ("ModA.esp", b"esp-a"),
+                ("SKSE/Plugins/Shared.dll", b"old-a"),
+                ("SKSE/Plugins/OnlyA.dll", b"only-a"),
+            ]),
+        )
+        .unwrap();
+        let added_a = add_for_target(&zip_a, &target).unwrap();
+        record_installed_nexus_id_for(&target, 11111, &added_a);
+
+        let zip_b = d.join("ModB.zip");
+        std::fs::write(
+            &zip_b,
+            zip_of(&[
+                ("ModB.esp", b"esp-b"),
+                ("SKSE/Plugins/Shared.dll", b"new-b"),
+            ]),
+        )
+        .unwrap();
+        let added_b = add_for_target(&zip_b, &target).unwrap();
+        record_installed_nexus_id_for(&target, 22222, &added_b);
+
+        assert!(installed_nexus_ids(&target).contains(&11111));
+        assert!(installed_nexus_ids(&target).contains(&22222));
+        assert_eq!(
+            std::fs::read(game_dir.join("Data/SKSE/Plugins/Shared.dll")).unwrap(),
+            b"new-b"
+        );
+
+        // Disable OnlyA.dll via the helper, then delete ModA.
+        disable_skse_plugin_dll(&target, "OnlyA.dll").unwrap();
+        assert!(game_dir.join("Data/SKSE/Plugins/OnlyA.dll.disabled").is_file());
+
+        let mod_a = list_for_target(&target)
+            .into_iter()
+            .find(|m| m.name == "ModA")
+            .unwrap();
+        remove_for_target(&target, &mod_a).unwrap();
+
+        // ModA is gone from staging, Data/, Plugins.txt, and .sgl-nexus-ids;
+        // ModB's Shared.dll stays intact and ModA's Shared.dll was stripped from ModB's backup.
+        assert!(!mod_a.folder.exists());
+        assert!(!game_dir.join("Data/ModA.esp").exists());
+        assert!(!game_dir.join("Data/SKSE/Plugins/OnlyA.dll").exists());
+        assert!(!game_dir.join("Data/SKSE/Plugins/OnlyA.dll.disabled").exists());
+        assert_eq!(
+            std::fs::read(game_dir.join("Data/SKSE/Plugins/Shared.dll")).unwrap(),
+            b"new-b"
+        );
+        let ptxt = std::fs::read_to_string(&plugins_txt).unwrap();
+        assert!(!ptxt.contains("ModA.esp"), "{ptxt}");
+        assert!(ptxt.contains("ModB.esp"), "{ptxt}");
+        assert!(!installed_nexus_ids(&target).contains(&11111));
+        assert!(installed_nexus_ids(&target).contains(&22222));
+
+        // Removing ModB must NOT resurrect ModA's old Shared.dll!
+        let mod_b = list_for_target(&target)
+            .into_iter()
+            .find(|m| m.name == "ModB")
+            .unwrap();
+        remove_for_target(&target, &mod_b).unwrap();
+        assert!(!game_dir.join("Data/SKSE/Plugins/Shared.dll").exists());
+        assert!(!installed_nexus_ids(&target).contains(&22222));
+
+        // Wipe all mods removes multiple overlapping mods cleanly while keeping vanilla/SKSE files.
+        let vanilla = game_dir.join("Data/Skyrim.esm");
+        add_for_target(&zip_a, &target).unwrap();
+        add_for_target(&zip_b, &target).unwrap();
+        assert_eq!(list_for_target(&target).len(), 2);
+        assert_eq!(wipe_all_mods_for_target(&target).unwrap(), 2);
+        assert!(list_for_target(&target).is_empty());
+        assert!(vanilla.is_file());
+        assert!(!game_dir.join("Data/ModA.esp").exists());
+        assert!(!game_dir.join("Data/ModB.esp").exists());
+        assert!(!game_dir.join("Data/SKSE/Plugins/Shared.dll").exists());
+        assert!(installed_nexus_ids(&target).is_empty());
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn skse_report_filters_resolved_and_maps_owners() {
+        let d = tmp("skse-report-live");
+        let game_dir = d.join("SkyrimSE");
+        let skse_dir = d.join("pfx/drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition/SKSE");
+        std::fs::create_dir_all(game_dir.join("Data/SKSE/Plugins")).unwrap();
+        std::fs::create_dir_all(&skse_dir).unwrap();
+        std::fs::write(game_dir.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(game_dir.join("Data/Skyrim.esm"), b"esm").unwrap();
+        std::fs::write(
+            skse_dir.join("skse64.log"),
+            "SKSE64 runtime: initialize (version = 2.3.1 01070680)\n\
+             plugin ConsoleUtilSSE.dll (00000001 ConsoleUtilSSE 01040000) must be recompiled for new address library 0 (handle 0)\n\
+             plugin fnis_aa.dll (00000001 fnis_aa 03010010) disabled, fatal error occurred while loading plugin 0 (handle 3)\n",
+        )
+        .unwrap();
+
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: game_dir.clone(),
+            platform: Platform::Windows,
+            via_steam: true,
+            prefix: Some(d.join("pfx")),
+        };
+
+        let zip = d.join("ConsoleUtilSSE.zip");
+        std::fs::write(&zip, zip_of(&[("SKSE/Plugins/ConsoleUtilSSE.dll", b"dll")])).unwrap();
+        add_for_target(&zip, &target).unwrap();
+
+        let report = read_skse_report(&target).unwrap();
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.resolved_since_run, 1); // fnis_aa.dll is not on disk
+        assert_eq!(report.issues[0].file, "ConsoleUtilSSE.dll");
+        let owners = mods_owning_skse_plugin(&target, "ConsoleUtilSSE.dll");
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].name, "ConsoleUtilSSE");
+
+        disable_skse_plugin_dll(&target, "ConsoleUtilSSE.dll").unwrap();
+        let report2 = read_skse_report(&target).unwrap();
+        assert!(report2.issues.is_empty());
+        assert_eq!(report2.resolved_since_run, 2);
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Reads (never changes) a real install: `SGL_SKYRIM_DIR=… SGL_SKYRIM_PFX=… cargo test -- --ignored live_health`.
+    #[test]
+    #[ignore]
+    fn live_health_checks() {
+        let (Ok(dir), Ok(pfx)) = (std::env::var("SGL_SKYRIM_DIR"), std::env::var("SGL_SKYRIM_PFX")) else {
+            return;
+        };
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: PathBuf::from(dir),
+            platform: Platform::Windows,
+            via_steam: true,
+            prefix: Some(PathBuf::from(pfx)),
+        };
+        eprintln!("game {:?} skse {:?}", target.game_version(), target.loader_version());
+        eprintln!("address library ok: {:?}", address_library_ok(&target));
+        let b = behavior_state(&target);
+        eprintln!("behaviors: tool {:?} found {:?} needs_run {}", b.tool, b.found, b.needs_run);
+        eprintln!("master: {:?}", master_behavior_file(&target));
+        eprintln!("LE animation mods: {:?}", mods_with_32bit_animations(&target));
+        let r = read_skse_report(&target).expect("skse log");
+        eprintln!("skse {:?}: {} loaded, {} issues", r.runtime, r.loaded.len(), r.issues.len());
+        for i in &r.issues {
+            eprintln!("  {} ({}): {}", i.name, i.file, i.hint);
+        }
+    }
+
+    /// Talks to skse.silverlock.org: `cargo test -- --ignored live_skse`.
+    #[test]
+    #[ignore]
+    fn live_skse_pick() {
+        let html = net::get_text("https://skse.silverlock.org/").unwrap();
+        let rel = pick_skse_from_html(&html, Moddable::SkyrimSE, Some("1.7.104.0"), false).unwrap();
+        eprintln!("{rel:?} nexus={:?}", rel.nexus_page());
+        assert!(!rel.url.contains("2_00_20"));
     }
 
     #[test]
