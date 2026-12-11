@@ -14,6 +14,7 @@ mod saves;
 mod scan;
 mod selfupdate;
 mod steam;
+mod theme;
 mod wldnd;
 
 use eframe::egui;
@@ -38,8 +39,9 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("SimpleGamesLinux")
         .with_app_id("simplegameslinux")
-        .with_inner_size([1120.0, 740.0])
-        .with_min_inner_size([560.0, 420.0]);
+        .with_decorations(false)
+        .with_inner_size([1160.0, 760.0])
+        .with_min_inner_size([640.0, 460.0]);
     if let Ok(icon) =
         eframe::icon_data::from_png_bytes(include_bytes!("../assets/simplegameslinux.png"))
     {

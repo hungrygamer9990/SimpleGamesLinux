@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/simplegameslinux.svg" width="104" alt="SimpleGamesLinux icon">
+<img src="assets/simplegameslinux.png" width="104" alt="SimpleGamesLinux icon">
 
 # SimpleGamesLinux
 

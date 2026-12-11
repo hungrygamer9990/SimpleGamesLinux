@@ -4,7 +4,7 @@ use crate::art;
 use crate::deps;
 use crate::launch::{self, LaunchEnv};
 use crate::model::*;
-use crate::mods::{self, ModInfo, ModTarget, Platform, SmapiRelease};
+use crate::mods::{self, LoaderRelease, ModInfo, ModTarget, Moddable, Platform, SkyrimPlugin};
 use crate::paths::Paths;
 use crate::procs;
 use crate::proton::{self, Flavor, ProtonInstall, ProtonKind, Resolved};
@@ -12,8 +12,9 @@ use crate::saves::{self, SaveCandidate};
 use crate::scan::{self, DownloadFind, ExeType};
 use crate::selfupdate::{self, AppRelease, InstallKind};
 use crate::steam;
+use crate::theme::{self, ACCENT, ERROR, OK};
 use crate::wldnd;
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -23,11 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-const ACCENT: Color32 = Color32::from_rgb(102, 192, 244);
-const ERROR: Color32 = Color32::from_rgb(235, 100, 100);
-const OK: Color32 = Color32::from_rgb(120, 210, 130);
-const CARD_W: f32 = 160.0;
-const CARD_IMG_H: f32 = 240.0;
+const CARD_W: f32 = 166.0;
+const CARD_IMG_H: f32 = 246.0;
 
 /// Results coming back from background threads.
 enum Msg {
@@ -64,9 +62,10 @@ enum Msg {
     AppUpdated(Result<String, String>),
     /// A game's processes were stopped (how many were running).
     Stopped(String, usize),
-    SmapiLatest(Result<SmapiRelease, String>),
-    SmapiProgress(u64, u64),
-    SmapiInstalled(Result<String, String>),
+    LoaderLatest(String, Result<LoaderRelease, String>),
+    LoaderProgress(u64, u64),
+    LoaderInstalled(Result<String, String>),
+    PickedLoaderArchive(Option<PathBuf>),
     /// Mod files picked with Browse… (several at once).
     PickedMods(Vec<PathBuf>),
     /// Each dropped/picked file and the mods it added (or why it didn't).
@@ -117,22 +116,33 @@ struct SavePrompt {
     selected: Vec<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModSubTab {
+    Mods,
+    Plugins,
+}
+
 /// The Mods tab, showing one game's mods.
 struct ModsDialog {
     id: String,
     target: ModTarget,
+    game_version: Option<String>,
     loader_version: Option<String>,
     mods: Vec<ModInfo>,
+    plugins: Vec<SkyrimPlugin>,
     /// What the last add did, per file: (file name, message, is error).
     results: Vec<(String, String, bool)>,
     adding: bool,
+    confirm_remove: Option<PathBuf>,
+    mod_search: String,
+    subtab: ModSubTab,
 }
 
-/// SMAPI's newest release and any download in progress.
+/// Mod loader (SMAPI / SKSE) latest releases and download progress.
 #[derive(Default)]
-struct SmapiState {
-    latest: Option<Result<SmapiRelease, String>>,
-    checking: bool,
+struct LoaderState {
+    latest: HashMap<String, Result<LoaderRelease, String>>,
+    checking: HashSet<String>,
     progress: Option<(u64, u64)>,
 }
 
@@ -229,7 +239,7 @@ pub struct App {
     /// Which games have mod support, worked out once per game (it looks at files).
     moddable: HashMap<String, Option<ModTarget>>,
     mods: Option<ModsDialog>,
-    smapi: SmapiState,
+    loader: LoaderState,
     /// Drag and drop under Wayland, which winit doesn't deliver (see wldnd.rs).
     wl_dnd: Option<Receiver<wldnd::DndEvent>>,
     /// Tells the Wayland listener whether a drop would land anywhere (the Mods tab).
@@ -242,13 +252,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
         egui_extras::install_image_loaders(&ctx);
-        ctx.set_theme(egui::Theme::Dark);
-        ctx.all_styles_mut(|style| {
-            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-            style.spacing.button_padding = Vec2::new(10.0, 5.0);
-            style.visuals.selection.bg_fill = Color32::from_rgb(40, 100, 150);
-            style.visuals.hyperlink_color = ACCENT;
-        });
+        theme::apply(&ctx);
 
         let paths = Paths::new();
         let lib = Library::load(&paths.library_file);
@@ -317,7 +321,7 @@ impl App {
             stopping: HashSet::new(),
             moddable: HashMap::new(),
             mods: None,
-            smapi: SmapiState::default(),
+            loader: LoaderState::default(),
             wl_dnd: None,
             wl_accepting: Arc::new(AtomicBool::new(false)),
             wl_hover: false,
@@ -704,9 +708,12 @@ impl App {
                 self.pgids.insert(id.to_string(), child.id());
                 self.mark_played(id);
                 let with = if modded.is_some() && !game.mods_off {
-                    " with SMAPI"
+                    format!(
+                        " with {}",
+                        target.as_ref().map_or("mods", |t| t.game.loader())
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 self.set_status(format!("Starting {}{with}…", game.name), false);
                 let id = id.to_string();
@@ -1175,17 +1182,32 @@ impl App {
                         }
                     }
                 }
-                Msg::SmapiLatest(r) => {
-                    self.smapi.checking = false;
-                    self.smapi.latest = Some(r);
+                Msg::LoaderLatest(gid, r) => {
+                    self.loader.checking.remove(&gid);
+                    self.loader.latest.insert(gid, r);
                 }
-                Msg::SmapiProgress(done, total) => self.smapi.progress = Some((done, total)),
-                Msg::SmapiInstalled(r) => {
-                    self.smapi.progress = None;
+                Msg::LoaderProgress(done, total) => self.loader.progress = Some((done, total)),
+                Msg::LoaderInstalled(r) => {
+                    self.loader.progress = None;
                     self.refresh_mods();
+                    let loader_name = self
+                        .mods
+                        .as_ref()
+                        .map(|d| d.target.game.loader())
+                        .unwrap_or("Mod loader");
                     match r {
-                        Ok(v) => self.set_status(format!("SMAPI {v} is installed."), false),
-                        Err(e) => self.set_status(format!("SMAPI install failed: {e}"), true),
+                        Ok(v) => self.set_status(format!("{loader_name} {v} is installed."), false),
+                        Err(e) => {
+                            self.set_status(format!("{loader_name} install failed: {e}"), true)
+                        }
+                    }
+                }
+                Msg::PickedLoaderArchive(path) => {
+                    if let (Some(path), Some(d)) = (path, &self.mods) {
+                        let target = d.target.clone();
+                        self.spawn(move || {
+                            Msg::LoaderInstalled(mods::install_skse_from_archive(&path, &target))
+                        });
                     }
                 }
                 Msg::PickedMods(paths) => self.add_mods(paths),
@@ -1259,41 +1281,100 @@ impl App {
     // ---------- UI ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
+        let ctx = ui.ctx().clone();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
         ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            ui.add(
-                egui::Image::from_bytes(
-                    "bytes://simplegameslinux-icon.png",
-                    include_bytes!("../assets/simplegameslinux.png"),
-                )
-                .fit_to_exact_size(Vec2::splat(26.0)),
-            );
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.label(
-                RichText::new("SimpleGames")
-                    .size(17.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            ui.label(RichText::new("Linux").size(17.0).color(ACCENT));
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_space(20.0);
-            let mut tabs = vec![(Tab::Library, "Library")];
-            if self.any_moddable() {
-                tabs.push((Tab::Mods, "Mods"));
+            // Draggable brand area (left).
+            let brand_resp = ui
+                .horizontal(|ui| {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Image::from_bytes(
+                            "bytes://simplegameslinux-header.png",
+                            include_bytes!("../assets/simplegameslinux-header.png"),
+                        )
+                        .fit_to_exact_size(Vec2::splat(36.0)),
+                    );
+                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(
+                        RichText::new("SimpleGames")
+                            .size(17.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(RichText::new("Linux").size(17.0).strong().color(ACCENT));
+                })
+                .response
+                .interact(Sense::click_and_drag());
+            if brand_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-            tabs.extend([(Tab::Updates, "Updates"), (Tab::Settings, "Settings")]);
-            for (tab, label) in tabs {
-                if ui
-                    .selectable_label(self.tab == tab, RichText::new(label).size(15.0))
-                    .clicked()
-                {
-                    self.tab = tab;
+            if brand_resp.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(16.0);
+
+            let moddable_count = self.moddable_games().len();
+            let mut tabs: Vec<(Tab, &str, Option<String>)> = vec![(Tab::Library, "Library", None)];
+            if moddable_count > 0 {
+                let badge = (moddable_count > 1).then(|| moddable_count.to_string());
+                tabs.push((Tab::Mods, "Mods", badge));
+            }
+            tabs.extend([
+                (Tab::Updates, "Updates", None),
+                (Tab::Settings, "Settings", None),
+            ]);
+
+            egui::Frame::NONE
+                .fill(theme::BG_CANVAS)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(255))
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (tab, label, badge) in tabs {
+                        if theme::nav_pill(ui, label, self.tab == tab, badge.as_deref()).clicked() {
+                            if tab == Tab::Mods {
+                                let games = self.moddable_games();
+                                if games.len() == 1 {
+                                    let only_id = games[0].0.clone();
+                                    self.open_mods(&only_id);
+                                } else {
+                                    // Show the moddable games library grid when multiple exist.
+                                    self.mods = None;
+                                    self.tab = Tab::Mods;
+                                }
+                            } else {
+                                self.tab = tab;
+                            }
+                        }
+                    }
+                });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Custom COSMIC client-side window controls on the far right.
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if theme::window_control_button(ui, theme::WindowBtn::Close, maximized).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            }
-            if self.tab == Tab::Library {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::window_control_button(ui, theme::WindowBtn::Maximize, maximized).clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if theme::window_control_button(ui, theme::WindowBtn::Minimize, maximized).clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                if self.tab == Tab::Library {
                     let scan = ui.add_enabled(!self.scanning, egui::Button::new("⟳ Scan"));
                     if scan
                         .on_hover_text("Look for games in the usual folders, Steam and Downloads")
@@ -1301,7 +1382,7 @@ impl App {
                     {
                         self.start_scan();
                     }
-                    if ui.button("➕ Add game").clicked() {
+                    if ui.add(theme::primary_button("➕ Add game")).clicked() {
                         self.add = Some(AddDialog {
                             path: String::new(),
                             name: String::new(),
@@ -1310,20 +1391,32 @@ impl App {
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("🔍 Search")
+                            .hint_text("🔍 Search library…")
                             .desired_width(180.0),
                     );
-                });
-            }
+                }
+
+                // Remaining empty header area acts as a drag & double-click-to-maximize handle.
+                let avail_w = ui.available_width().max(16.0);
+                let drag_resp = ui.allocate_response(
+                    Vec2::new(avail_w, 30.0),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+            });
         });
-        ui.add_space(4.0);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if self.scanning {
                 ui.spinner();
-                ui.label("Scanning for games…");
+                ui.label(RichText::new("Scanning for games…").color(theme::TEXT_MUTED));
                 ui.separator();
             }
             for install in &self.installing {
@@ -1345,7 +1438,7 @@ impl App {
                     .keys()
                     .filter_map(|id| self.lib.get(id).map(|g| g.name.clone()))
                     .collect();
-                ui.label(RichText::new(format!("▶ Running: {}", names.join(", "))).color(OK));
+                theme::badge(ui, &format!("▶ Running: {}", names.join(", ")), OK);
                 ui.separator();
             }
             if let Some(tag) = self.update.installed.clone()
@@ -1365,8 +1458,8 @@ impl App {
                 let faded = at.elapsed() > Duration::from_secs(20);
                 let color = match (error, faded) {
                     (true, false) => ERROR,
-                    (_, true) => ui.visuals().weak_text_color(),
-                    _ => ui.visuals().text_color(),
+                    (_, true) => theme::TEXT_MUTED,
+                    _ => theme::TEXT_PRIMARY,
                 };
                 ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
             }
@@ -2159,16 +2252,6 @@ impl App {
 
     // ---------- mods ----------
 
-    /// Works out mod support for every game (cached, so cheap after the first time).
-    fn any_moddable(&mut self) -> bool {
-        let ids: Vec<String> = self.lib.games.iter().map(|g| g.id.clone()).collect();
-        let mut any = false;
-        for id in ids {
-            any |= self.mod_target(&id).is_some();
-        }
-        any
-    }
-
     /// Moddable games in the library, by name.
     fn moddable_games(&mut self) -> Vec<(String, String)> {
         let mut games: Vec<(String, String)> = self
@@ -2182,28 +2265,29 @@ impl App {
         games
     }
 
-    /// Keeps the Mods tab pointing at a moddable game, and leaves it if none is left.
+    /// Keeps the Mods tab valid: leaves it if no moddable game remains, auto-opens
+    /// when only one exists, and returns to the Moddable Games Library if the open
+    /// game was removed.
     fn check_mods_tab(&mut self) {
         if self.tab != Tab::Mods {
             return;
         }
         let games = self.moddable_games();
+        if games.is_empty() {
+            self.mods = None;
+            self.tab = Tab::Library;
+            return;
+        }
         let current_ok = self
             .mods
             .as_ref()
             .is_some_and(|d| games.iter().any(|(id, _)| *id == d.id));
-        if current_ok {
-            return;
+        if self.mods.is_some() && !current_ok {
+            self.mods = None;
         }
-        match games.first() {
-            Some((id, _)) => {
-                let id = id.clone();
-                self.open_mods(&id);
-            }
-            None => {
-                self.mods = None;
-                self.tab = Tab::Library;
-            }
+        if self.mods.is_none() && games.len() == 1 {
+            let id = games[0].0.clone();
+            self.open_mods(&id);
         }
     }
 
@@ -2213,24 +2297,50 @@ impl App {
             return;
         };
         self.tab = Tab::Mods;
+        let game_version = target.game_version();
+        let loader_version = target.loader_version();
+        let mods = mods::list_for_target(&target);
+        let plugins = mods::list_skyrim_plugins(&target);
+        let target_clone = target.clone();
         self.mods = Some(ModsDialog {
             id: id.to_string(),
-            loader_version: target.loader_version(),
-            mods: mods::list(&target.mods_dir()),
             target,
+            game_version,
+            loader_version,
+            mods,
+            plugins,
             results: Vec::new(),
             adding: false,
+            confirm_remove: None,
+            mod_search: String::new(),
+            subtab: ModSubTab::Mods,
         });
-        if self.smapi.latest.is_none() && !self.smapi.checking {
-            self.smapi.checking = true;
-            self.spawn(|| Msg::SmapiLatest(mods::fetch_latest_smapi()));
+        let gid = id.to_string();
+        if !self.loader.latest.contains_key(&gid) && !self.loader.checking.contains(&gid) {
+            self.fetch_loader_release(gid, target_clone);
         }
+    }
+
+    fn fetch_loader_release(&mut self, gid: String, target: ModTarget) {
+        self.loader.checking.insert(gid.clone());
+        self.spawn(move || {
+            let res = match target.game {
+                Moddable::StardewValley => mods::fetch_latest_smapi(),
+                Moddable::SkyrimSE | Moddable::SkyrimLE | Moddable::SkyrimVR => {
+                    mods::fetch_latest_skse(&target)
+                }
+            };
+            Msg::LoaderLatest(gid, res)
+        });
     }
 
     fn refresh_mods(&mut self) {
         if let Some(d) = &mut self.mods {
+            d.game_version = d.target.game_version();
             d.loader_version = d.target.loader_version();
-            d.mods = mods::list(&d.target.mods_dir());
+            d.mods = mods::list_for_target(&d.target);
+            d.plugins = mods::list_skyrim_plugins(&d.target);
+            d.confirm_remove = None;
         }
     }
 
@@ -2249,7 +2359,7 @@ impl App {
         }
         d.adding = true;
         d.results.clear();
-        let mods_dir = d.target.mods_dir();
+        let target = d.target.clone();
         self.spawn(move || {
             Msg::ModsAdded(
                 paths
@@ -2260,7 +2370,7 @@ impl App {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
-                        (name, mods::add(p, &mods_dir))
+                        (name, mods::add_for_target(p, &target))
                     })
                     .collect(),
             )
@@ -2286,30 +2396,137 @@ impl App {
         });
     }
 
-    fn install_smapi(&mut self, rel: SmapiRelease) {
+    fn pick_loader_archive(&self, loader_name: &str) {
+        let start = self.paths.downloads();
+        let title = format!("Choose {loader_name} .7z or .zip archive");
+        self.spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_directory(start)
+                .set_title(title)
+                .add_filter("Archives", &["7z", "zip"])
+                .pick_file();
+            Msg::PickedLoaderArchive(picked)
+        });
+    }
+
+    fn install_loader(&mut self, rel: LoaderRelease) {
         let Some(d) = &self.mods else { return };
-        if self.smapi.progress.is_some() {
+        if self.loader.progress.is_some() {
             return;
         }
-        self.smapi.progress = Some((0, rel.size));
+        self.loader.progress = Some((0, rel.size));
         let target = d.target.clone();
         let scratch = self.paths.data.join("downloads");
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.spawn(move || {
-            Msg::SmapiInstalled(mods::install_smapi(
-                &rel,
-                &target,
-                &scratch,
-                |done, total| {
-                    let _ = tx.send(Msg::SmapiProgress(done, total));
-                    ctx.request_repaint();
-                },
-            ))
+            let cb = |done, total| {
+                let _ = tx.send(Msg::LoaderProgress(done, total));
+                ctx.request_repaint();
+            };
+            let res = match target.game {
+                Moddable::StardewValley => mods::install_smapi(&rel, &target, &scratch, cb),
+                Moddable::SkyrimSE | Moddable::SkyrimLE | Moddable::SkyrimVR => {
+                    mods::install_skse(&rel, &target, &scratch, cb)
+                }
+            };
+            Msg::LoaderInstalled(res)
         });
     }
 
+    /// Grid library of installed moddable games (shown when >1 moddable game exists
+    /// and none is currently opened).
+    fn mods_library_view(&mut self, ui: &mut egui::Ui) {
+        let games = self.moddable_games();
+        let mut cards = Vec::with_capacity(games.len());
+        for (gid, name) in &games {
+            let Some(target) = self.mod_target(gid) else {
+                continue;
+            };
+            let Some(game) = self.lib.get(gid) else {
+                continue;
+            };
+            let art = game.art.clone().filter(|a| a.exists());
+            let installed_mods = mods::list_for_target(&target);
+            let active_count = installed_mods.iter().filter(|m| m.enabled).count();
+            let loader_name = target.game.loader();
+            let loader_ver = target.loader_version();
+            let plat = match (target.via_steam, target.platform) {
+                (true, _) => "Steam",
+                (false, Platform::Linux) => "Linux",
+                (false, Platform::Windows) => "Windows",
+            };
+            let status_line = match &loader_ver {
+                Some(v) => format!("{loader_name} {v} · {active_count}/{} mods", installed_mods.len()),
+                None => format!("{loader_name} not installed · {} mods", installed_mods.len()),
+            };
+            cards.push((
+                gid.clone(),
+                name.clone(),
+                format!("{} · {plat}", target.game.edition_label()),
+                status_line,
+                art,
+                loader_ver.is_some(),
+                self.game_running(gid),
+            ));
+        }
+
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Moddable Games Library")
+                    .size(20.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new("Only installed games with mod support appear here. Click a game to manage its framework, drag & drop mods, and activation.")
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+        ui.add_space(12.0);
+
+        let mut picked: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("mods_library_scroll")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let gap = 20.0;
+                let cols =
+                    (((ui.available_width() + gap) / (CARD_W + gap)).floor() as usize).max(1);
+                for row in cards.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (gid, name, edition_line, status_line, art, loader_ok, running) in row {
+                            if mod_library_card(
+                                ui,
+                                name,
+                                edition_line,
+                                status_line,
+                                art.as_deref(),
+                                *loader_ok,
+                                *running,
+                            )
+                            .clicked()
+                            {
+                                picked = Some(gid.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            });
+
+        if let Some(gid) = picked {
+            self.open_mods(&gid);
+        }
+    }
+
     fn mods_tab(&mut self, ui: &mut egui::Ui) {
+        if self.mods.is_none() {
+            self.mods_library_view(ui);
+            return;
+        }
         let ctx = ui.ctx().clone();
         let games = self.moddable_games();
         let Some(d) = self.mods.as_ref() else { return };
@@ -2334,142 +2551,355 @@ impl App {
             self.add_mods(dropped);
         }
 
-        let latest = match &self.smapi.latest {
+        let latest = match self.loader.latest.get(&id) {
             Some(Ok(rel)) => Some(rel.clone()),
             _ => None,
         };
-        let latest_error = match &self.smapi.latest {
+        let latest_error = match self.loader.latest.get(&id) {
             Some(Err(e)) => Some(e.clone()),
             _ => None,
         };
-        let checking = self.smapi.checking;
-        let progress = self.smapi.progress;
+        let checking = self.loader.checking.contains(&id);
+        let progress = self.loader.progress;
+
+        let switch_options: Vec<(String, String)> = games
+            .iter()
+            .map(|(gid, gname)| {
+                let ed = self
+                    .mod_target(gid)
+                    .map(|t| t.game.edition_label())
+                    .unwrap_or("");
+                (gid.clone(), format!("{gname} ({ed})"))
+            })
+            .collect();
+
         let d = self.mods.as_ref().unwrap();
+        let is_skyrim = d.target.game.is_skyrim();
         let loader = d.target.game.loader();
+        let edition = d.target.game.edition_label();
         let mut action: Option<&str> = None;
+        let mut switch_to: Option<String> = None;
+        let mut back_to_library = false;
         let mut toggle: Option<(ModInfo, bool)> = None;
+        let mut remove_mod: Option<ModInfo> = None;
+        let mut confirm_remove: Option<PathBuf> = d.confirm_remove.clone();
+        let mut plugin_toggle: Option<(String, bool)> = None;
+        let mut plugin_move: Option<(String, isize)> = None;
         let mut mods_off = game.mods_off;
+        let mut mod_search = d.mod_search.clone();
+        let mut subtab = d.subtab;
 
-        let mut pick: Option<String> = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(760.0);
-            ui.add_space(8.0);
-            // More than one moddable game (say, Steam and GOG copies): pick which.
-            if games.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    for (gid, name) in &games {
-                        if ui.selectable_label(*gid == id, name).clicked() && *gid != id {
-                            pick = Some(gid.clone());
+        // Top click-through breadcrumb + game header (always visible at the top).
+        egui::Frame::NONE
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if games.len() > 1 {
+                    ui.horizontal(|ui| {
+                        if ui.button("← Moddable Games").clicked() {
+                            back_to_library = true;
                         }
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            ui.label(RichText::new(&game.name).size(18.0).strong());
-            ui.label(RichText::new(match d.target.platform {
-                Platform::Linux => "Linux version",
-                Platform::Windows => "Windows version (runs through Proton/Wine)",
-            }).weak());
-            ui.add_space(8.0);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Switch game:").small().color(theme::TEXT_MUTED));
+                        let current_label = format!("{} ({})", game.name, edition);
+                        egui::ComboBox::from_id_salt("mods_top_switch_combo")
+                            .selected_text(current_label)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for (gid, label) in &switch_options {
+                                    if ui.selectable_label(*gid == id, label).clicked()
+                                        && *gid != id
+                                    {
+                                        switch_to = Some(gid.clone());
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                }
 
-            // SMAPI
-            section(ui, loader, |ui| {
                 ui.horizontal(|ui| {
-                    match &d.loader_version {
-                        Some(v) => {
-                            ui.label(RichText::new(format!("✔ {loader} {v} is installed")).color(OK));
-                        }
-                        None => {
-                            ui.label(format!("{loader} isn't installed. Stardew mods need it."));
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some((done, total)) = progress {
-                            ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32)
-                                .desired_width(160.0)
-                                .text(format!("{} / {} MB", done / 1_048_576, total / 1_048_576)));
-                        } else if checking {
-                            ui.spinner();
-                        } else if let Some(rel) = &latest {
-                            let newer = d.loader_version.as_deref().is_none_or(|v| selfupdate::newer(&rel.tag, v));
-                            let label = match &d.loader_version {
-                                None => format!("Install {loader} {}", rel.tag),
-                                Some(_) if newer => format!("Update to {}", rel.tag),
-                                Some(_) => "Reinstall".to_string(),
-                            };
-                            let button = egui::Button::new(if newer { RichText::new(label).strong() } else { RichText::new(label) });
-                            if ui.add_enabled(!running, button)
-                                .on_disabled_hover_text("Close the game first")
-                                .on_hover_text("Downloads SMAPI from its GitHub releases (Pathoschild/SMAPI)")
-                                .clicked()
-                            {
-                                action = Some("install");
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(&game.name)
+                                .size(20.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            theme::badge(ui, edition, ACCENT);
+                            theme::badge(
+                                ui,
+                                match (d.target.via_steam, d.target.platform) {
+                                    (true, _) => "Steam",
+                                    (false, Platform::Linux) => "Linux",
+                                    (false, Platform::Windows) => "Windows (Proton/Wine)",
+                                },
+                                theme::TEXT_MUTED,
+                            );
+                            if let Some(ver) = &d.game_version {
+                                theme::badge(ui, &format!("v{ver}"), theme::RUST_WARM);
                             }
-                        } else if latest_error.is_some() && ui.button("⟳ Retry").clicked() {
-                            action = Some("recheck");
+                            if let Some(lv) = &d.loader_version {
+                                theme::badge(ui, &format!("{loader} {lv}"), OK);
+                            }
+                        });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if running {
+                            if ui.button(RichText::new("■ Stop").color(ERROR)).clicked() {
+                                action = Some("stop");
+                            }
+                        } else if ui.add(theme::primary_button("▶ Play")).clicked() {
+                            action = Some("play");
+                        }
+                        if ui.button("📂 Mods folder").clicked() {
+                            action = Some("folder");
+                        }
+                        if is_skyrim && ui.button("📂 Data").clicked() {
+                            action = Some("data-folder");
                         }
                     });
                 });
-                if let Some(e) = &latest_error {
-                    ui.label(RichText::new(format!("Couldn't check for {loader}: {e}")).small().color(ERROR));
-                }
-                if d.loader_version.is_some() {
-                    if d.target.via_steam {
-                        match d.target.steam_launch_options() {
-                            Some(opts) => {
-                                ui.label("Steam starts this game, so set its launch options (Steam → Stardew Valley → Properties) to:");
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Label::new(RichText::new(opts).monospace().small()).truncate());
-                                    if ui.small_button("Copy").clicked() {
-                                        ui.ctx().copy_text(opts.to_string());
-                                    }
-                                });
-                            }
-                            None => {
-                                ui.label(RichText::new("Steam starts SMAPI automatically now.").weak());
-                            }
-                        }
-                    } else {
-                        ui.checkbox(&mut mods_off, "Start without mods (plain game)");
+            });
+
+        ui.add_space(12.0);
+
+        // Left column: Mod Activation Center + Drag & Drop Mods.
+        let render_left_controls = |ui: &mut egui::Ui,
+                                    action: &mut Option<&str>,
+                                    mods_off: &mut bool| {
+            theme::section(ui, "Mod Activation Center", |ui| {
+                match &d.loader_version {
+                    Some(v) => {
+                        ui.label(
+                            RichText::new(format!("✔ {loader} {v} is installed and ready"))
+                                .color(OK)
+                                .strong(),
+                        );
                     }
+                    None => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{loader} isn't installed yet. Install it to activate script mods."
+                            ))
+                            .color(theme::WARN),
+                        );
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some((done, total)) = progress {
+                        let text = if total > 0 {
+                            format!("{} / {} MB", done / 1_048_576, total / 1_048_576)
+                        } else {
+                            format!("{} KB", done >> 10)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(if total > 0 {
+                                done as f32 / total as f32
+                            } else {
+                                0.4
+                            })
+                            .desired_width(220.0)
+                            .text(text),
+                        );
+                    } else if checking {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("Checking {loader}…")).weak());
+                    } else {
+                        if let Some(rel) = &latest {
+                            let newer = d
+                                .loader_version
+                                .as_deref()
+                                .is_none_or(|v| selfupdate::newer(&rel.tag, v));
+                            let label = match &d.loader_version {
+                                None => format!("Install mod framework ({loader} {})", rel.tag),
+                                Some(_) if newer => format!("Update mod framework to {}", rel.tag),
+                                Some(_) => "Reinstall mod framework".to_string(),
+                            };
+                            let resp = if newer {
+                                ui.add_enabled(!running, theme::primary_button(label))
+                            } else {
+                                ui.add_enabled(!running, egui::Button::new(label))
+                            };
+                            if resp
+                                .on_disabled_hover_text("Close the game first")
+                                .on_hover_text(if is_skyrim {
+                                    "Downloads the matching SKSE build from skse.silverlock.org"
+                                } else {
+                                    "Downloads SMAPI from GitHub releases (Pathoschild/SMAPI)"
+                                })
+                                .clicked()
+                            {
+                                *action = Some("install");
+                            }
+                        } else if latest_error.is_some() && ui.button("⟳ Retry").clicked() {
+                            *action = Some("recheck");
+                        }
+                        if is_skyrim
+                            && ui
+                                .add_enabled(!running, egui::Button::new("📦 From .7z/.zip…"))
+                                .on_hover_text("Install an SKSE archive you downloaded manually")
+                                .clicked()
+                        {
+                            *action = Some("pick-loader");
+                        }
+                    }
+                });
+
+                if let Some(e) = &latest_error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Couldn't check for {loader}: {e}"))
+                            .small()
+                            .color(ERROR),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let count = d.mods.len();
+                let active = d.mods.iter().filter(|m| m.enabled).count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{active} of {count} mods active"))
+                            .strong()
+                            .color(if active > 0 { OK } else { theme::TEXT_MUTED }),
+                    );
+                    if count > 0 {
+                        if ui
+                            .add_enabled(!running && active < count, egui::Button::new("Activate all"))
+                            .clicked()
+                        {
+                            *action = Some("enable-all");
+                        }
+                        if ui
+                            .add_enabled(!running && active > 0, egui::Button::new("Deactivate all"))
+                            .clicked()
+                        {
+                            *action = Some("disable-all");
+                        }
+                    }
+                });
+
+                if d.loader_version.is_some() && !d.target.via_steam {
+                    ui.add_space(4.0);
+                    ui.checkbox(mods_off, "Launch without mod loader (vanilla)");
+                }
+
+                if d.loader_version.is_some()
+                    && d.target.via_steam
+                    && let Some(opts) = d.target.steam_launch_options()
+                {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Steam launch options (Steam → {} → Properties):",
+                            game.name
+                        ))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(opts).monospace().small().color(ACCENT))
+                                .truncate(),
+                        );
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(opts.to_string());
+                        }
+                    });
+                } else if d.loader_version.is_some()
+                    && d.target.via_steam
+                    && d.target.steam_launch_options().is_none()
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Steam starts {loader} automatically now."))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
                 }
             });
 
-            // Adding mods
-            section(ui, "Add mods", |ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 92.0), Sense::hover());
-                let stroke_color = if hovering && !running { ACCENT } else { ui.visuals().weak_text_color() };
-                let painter = ui.painter_at(rect.expand(2.0));
-                painter.rect_filled(rect, 8.0, if hovering && !running {
-                    ACCENT.gamma_multiply(0.12)
+            theme::section(ui, "Drag & Drop Mods", |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 112.0),
+                    Sense::hover(),
+                );
+                let active_drop = hovering && !running;
+                let stroke_color = if active_drop {
+                    ACCENT
                 } else {
-                    ui.visuals().extreme_bg_color
-                });
-                painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.5, stroke_color), egui::StrokeKind::Inside);
+                    theme::BORDER_STRONG
+                };
+                let painter = ui.painter_at(rect.expand(2.0));
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(10),
+                    if active_drop {
+                        theme::ACCENT_FILL
+                    } else {
+                        theme::BG_CANVAS
+                    },
+                );
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(10),
+                    Stroke::new(if active_drop { 2.0 } else { 1.2 }, stroke_color),
+                    StrokeKind::Inside,
+                );
                 let text = if running {
                     "Close the game before changing mods".to_string()
                 } else if d.adding {
-                    "Adding…".to_string()
+                    "Installing mod files…".to_string()
                 } else if hovering {
-                    "Drop to add".to_string()
+                    "Release to install mods".to_string()
+                } else if is_skyrim {
+                    "Drop Skyrim .zip / .7z mods or folders".to_string()
                 } else {
-                    "Drop mod .zip or .7z files, or folders, here".to_string()
+                    "Drop Stardew .zip / .7z mods or folders".to_string()
                 };
-                painter.text(rect.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, text, FontId::proportional(16.0), stroke_color);
                 painter.text(
-                    rect.center() + Vec2::new(0.0, 14.0),
+                    rect.center() - Vec2::new(0.0, 12.0),
                     Align2::CENTER_CENTER,
-                    "Downloads from Nexus Mods and similar sites. Updating a mod is the same: add the new version.",
-                    FontId::proportional(12.0),
-                    ui.visuals().weak_text_color(),
+                    text,
+                    FontId::proportional(14.5),
+                    if active_drop { ACCENT } else { theme::TEXT_PRIMARY },
                 );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!running && !d.adding, egui::Button::new("📁 Browse for mod files…")).clicked() {
-                        action = Some("browse");
+                painter.text(
+                    rect.center() + Vec2::new(0.0, 12.0),
+                    Align2::CENTER_CENTER,
+                    if is_skyrim {
+                        "Data/ archives, loose .esp/.esm/.esl, or SKSE .7z"
+                    } else {
+                        "Nexus Mods archives — drop updates to replace"
+                    },
+                    FontId::proportional(11.5),
+                    theme::TEXT_MUTED,
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!running && !d.adding, egui::Button::new("📁 Browse files…"))
+                        .clicked()
+                    {
+                        *action = Some("browse");
                     }
-                    if ui.add_enabled(!running && !d.adding, egui::Button::new("📂 Add a mod folder…")).clicked() {
-                        action = Some("browse-folder");
+                    if ui
+                        .add_enabled(!running && !d.adding, egui::Button::new("📂 Add folder…"))
+                        .clicked()
+                    {
+                        *action = Some("browse-folder");
                     }
                     if d.adding {
                         ui.spinner();
@@ -2477,55 +2907,404 @@ impl App {
                 });
                 for (file, msg, error) in &d.results {
                     let color = if *error { ERROR } else { OK };
-                    ui.add(egui::Label::new(RichText::new(format!("{file}: {msg}")).small().color(color)).wrap());
+                    ui.add(
+                        egui::Label::new(RichText::new(format!("{file}: {msg}")).small().color(color))
+                            .wrap(),
+                    );
                 }
             });
+        };
 
-            // Installed mods
+        // Right column: spacious full-height Installed Mods list (and Plugins sub-tab for Skyrim).
+        let render_right_list = |ui: &mut egui::Ui,
+                                 mod_search: &mut String,
+                                 subtab: &mut ModSubTab,
+                                 toggle: &mut Option<(ModInfo, bool)>,
+                                 remove_mod: &mut Option<ModInfo>,
+                                 confirm_remove: &mut Option<PathBuf>,
+                                 plugin_toggle: &mut Option<(String, bool)>,
+                                 plugin_move: &mut Option<(String, isize)>| {
             let count = d.mods.len();
             let on = d.mods.iter().filter(|m| m.enabled).count();
-            section(ui, &format!("Installed mods ({on} of {count} on)"), |ui| {
-                if d.mods.is_empty() {
-                    ui.label(RichText::new("No mods yet.").weak());
-                }
-                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for m in &d.mods {
-                        ui.horizontal(|ui| {
-                            let mut enabled = m.enabled;
-                            if ui.add_enabled(!running, egui::Checkbox::without_text(&mut enabled))
-                                .on_hover_text(if m.enabled { "Turn off (keeps the files)" } else { "Turn on" })
-                                .changed()
+            let p_on = d.plugins.iter().filter(|p| p.enabled).count();
+            let p_total = d.plugins.len();
+
+            egui::Frame::NONE
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(ui.available_height());
+
+                    ui.horizontal(|ui| {
+                        if is_skyrim {
+                            if theme::nav_pill(
+                                ui,
+                                &format!("Installed Mods ({on}/{count})"),
+                                *subtab == ModSubTab::Mods,
+                                None,
+                            )
+                            .clicked()
                             {
-                                toggle = Some((m.clone(), enabled));
+                                *subtab = ModSubTab::Mods;
                             }
-                            let name = RichText::new(&m.name).strong();
-                            ui.label(if m.enabled { name } else { name.weak() });
-                            let mut detail = String::new();
-                            if !m.version.is_empty() {
-                                detail.push_str(&m.version);
+                            if theme::nav_pill(
+                                ui,
+                                &format!("Plugins & Load Order ({p_on}/{p_total})"),
+                                *subtab == ModSubTab::Plugins,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                *subtab = ModSubTab::Plugins;
                             }
-                            if !m.author.is_empty() {
-                                if !detail.is_empty() {
-                                    detail.push_str(" · ");
-                                }
-                                detail.push_str(&format!("by {}", m.author));
-                            }
-                            ui.label(RichText::new(detail).small().weak());
+                        } else {
+                            *subtab = ModSubTab::Mods;
+                            ui.label(
+                                RichText::new(format!("Installed Mods ({on} of {count} active)"))
+                                    .size(16.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(mod_search)
+                                    .hint_text("🔍 Filter…")
+                                    .desired_width(170.0),
+                            );
                         });
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    let q = normalize(mod_search);
+                    match *subtab {
+                        ModSubTab::Mods => {
+                            let filtered: Vec<&ModInfo> = d
+                                .mods
+                                .iter()
+                                .filter(|m| q.is_empty() || normalize(&m.name).contains(&q))
+                                .collect();
+                            if d.mods.is_empty() {
+                                ui.add_space(32.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("No mods installed yet")
+                                            .size(16.0)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Drop a mod .zip or .7z into the box on the left, or browse for files.")
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                });
+                            } else if filtered.is_empty() {
+                                ui.label(
+                                    RichText::new("No installed mods match that filter.")
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("mods_list_full_scroll")
+                                    .auto_shrink(false)
+                                    .show(ui, |ui| {
+                                        for m in filtered {
+                                            egui::Frame::NONE
+                                                .fill(theme::BG_COMPONENT)
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    if m.enabled {
+                                                        ACCENT.gamma_multiply(0.45)
+                                                    } else {
+                                                        theme::BORDER_SUBTLE
+                                                    },
+                                                ))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(14, 11))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        let mut enabled = m.enabled;
+                                                        if ui
+                                                            .add_enabled(
+                                                                !running,
+                                                                egui::Checkbox::without_text(&mut enabled),
+                                                            )
+                                                            .on_hover_text(if m.enabled {
+                                                                "Deactivate mod (keeps staged files)"
+                                                            } else {
+                                                                "Activate mod"
+                                                            })
+                                                            .changed()
+                                                        {
+                                                            *toggle = Some((m.clone(), enabled));
+                                                        }
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(&m.name)
+                                                                .size(14.5)
+                                                                .strong()
+                                                                .color(if m.enabled {
+                                                                    theme::TEXT_PRIMARY
+                                                                } else {
+                                                                    theme::TEXT_MUTED
+                                                                }),
+                                                        );
+                                                        theme::badge(
+                                                            ui,
+                                                            if m.enabled { "Active" } else { "Off" },
+                                                            if m.enabled { OK } else { theme::TEXT_MUTED },
+                                                        );
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if confirm_remove.as_ref()
+                                                                    == Some(&m.folder)
+                                                                {
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            !running,
+                                                                            egui::Button::new(
+                                                                                RichText::new("Confirm")
+                                                                                    .color(ERROR),
+                                                                            ),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        *remove_mod = Some(m.clone());
+                                                                    }
+                                                                    if ui.button("Cancel").clicked() {
+                                                                        *confirm_remove = None;
+                                                                    }
+                                                                } else if ui
+                                                                    .add_enabled(
+                                                                        !running,
+                                                                        egui::Button::new(
+                                                                            RichText::new("Remove")
+                                                                                .color(theme::TEXT_MUTED),
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    *confirm_remove =
+                                                                        Some(m.folder.clone());
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+
+                                                    let mut parts = Vec::new();
+                                                    if !m.version.is_empty() {
+                                                        parts.push(format!("v{}", m.version.trim_start_matches('v')));
+                                                    }
+                                                    if !m.author.is_empty() {
+                                                        parts.push(format!("by {}", m.author));
+                                                    }
+                                                    if m.file_count > 0 {
+                                                        parts.push(format!(
+                                                            "{} file{}",
+                                                            m.file_count,
+                                                            if m.file_count == 1 { "" } else { "s" }
+                                                        ));
+                                                    }
+                                                    if !m.plugins.is_empty() {
+                                                        parts.push(m.plugins.join(", "));
+                                                    }
+                                                    if !parts.is_empty() {
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(28.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(parts.join("  ·  "))
+                                                                        .small()
+                                                                        .color(theme::TEXT_MUTED),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                            ui.add_space(8.0);
+                                        }
+                                    });
+                            }
+                        }
+                        ModSubTab::Plugins => {
+                            if d.target.plugins_txt_path().is_none() {
+                                ui.label(
+                                    RichText::new("Launch the game once to initialize its Wine/Proton prefix so plugins.txt can be managed.")
+                                        .color(theme::WARN),
+                                );
+                                ui.add_space(8.0);
+                            }
+                            let filtered_plugins: Vec<&SkyrimPlugin> = d
+                                .plugins
+                                .iter()
+                                .filter(|p| q.is_empty() || normalize(&p.name).contains(&q))
+                                .collect();
+                            if filtered_plugins.is_empty() {
+                                ui.label(
+                                    RichText::new("No .esp / .esm / .esl plugins found.")
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("skyrim_plugins_full_scroll")
+                                    .auto_shrink(false)
+                                    .show(ui, |ui| {
+                                        for p in filtered_plugins {
+                                            egui::Frame::NONE
+                                                .fill(theme::BG_COMPONENT)
+                                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(12, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        let mut enabled = p.enabled;
+                                                        let check = ui.add_enabled(
+                                                            !running && !p.is_base,
+                                                            egui::Checkbox::without_text(&mut enabled),
+                                                        );
+                                                        if check.changed() {
+                                                            *plugin_toggle =
+                                                                Some((p.name.clone(), enabled));
+                                                        }
+                                                        ui.add_space(4.0);
+                                                        ui.label(if p.enabled {
+                                                            RichText::new(&p.name)
+                                                                .size(14.0)
+                                                                .strong()
+                                                                .color(theme::TEXT_PRIMARY)
+                                                        } else {
+                                                            RichText::new(&p.name)
+                                                                .size(14.0)
+                                                                .color(theme::TEXT_MUTED)
+                                                        });
+                                                        if p.is_base {
+                                                            theme::badge(
+                                                                ui,
+                                                                "Base Master",
+                                                                theme::TEXT_MUTED,
+                                                            );
+                                                        } else {
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            !running,
+                                                                            egui::Button::new("↓"),
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Move lower in load order",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        *plugin_move =
+                                                                            Some((p.name.clone(), 1));
+                                                                    }
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            !running,
+                                                                            egui::Button::new("↑"),
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Move higher in load order",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        *plugin_move = Some((
+                                                                            p.name.clone(),
+                                                                            -1,
+                                                                        ));
+                                                                    }
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            ui.add_space(6.0);
+                                        }
+                                    });
+                            }
+                        }
                     }
                 });
-            });
+        };
 
-            if ui.button("📂 Open Mods folder").clicked() {
-                action = Some("folder");
-            }
-            ui.add_space(8.0);
-        });
-        if let Some(gid) = pick {
+        if ui.available_width() >= 900.0 {
+            let total_h = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(380.0, total_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("mods_left_col_scroll")
+                            .auto_shrink(false)
+                            .show(ui, |ui| {
+                                render_left_controls(ui, &mut action, &mut mods_off);
+                            });
+                    },
+                );
+                ui.add_space(12.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), total_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        render_right_list(
+                            ui,
+                            &mut mod_search,
+                            &mut subtab,
+                            &mut toggle,
+                            &mut remove_mod,
+                            &mut confirm_remove,
+                            &mut plugin_toggle,
+                            &mut plugin_move,
+                        );
+                    },
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("mods_narrow_scroll")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    render_left_controls(ui, &mut action, &mut mods_off);
+                    render_right_list(
+                        ui,
+                        &mut mod_search,
+                        &mut subtab,
+                        &mut toggle,
+                        &mut remove_mod,
+                        &mut confirm_remove,
+                        &mut plugin_toggle,
+                        &mut plugin_move,
+                    );
+                });
+        }
+
+        if let Some(d) = &mut self.mods {
+            d.confirm_remove = confirm_remove;
+            d.mod_search = mod_search;
+            d.subtab = subtab;
+        }
+        if back_to_library {
+            self.mods = None;
+            return;
+        }
+        if let Some(gid) = switch_to {
             self.open_mods(&gid);
             return;
         }
-
         if mods_off != game.mods_off
             && let Some(g) = self.lib.get_mut(&id)
         {
@@ -2533,27 +3312,81 @@ impl App {
             self.dirty = true;
         }
         if let Some((m, on)) = toggle {
-            if let Err(e) = mods::set_enabled(&m, on) {
+            if let Some(d) = &self.mods
+                && let Err(e) = mods::set_enabled_for_target(&d.target, &m, on)
+            {
                 self.set_status(format!("Couldn't change {}: {e}", m.name), true);
             }
             self.refresh_mods();
         }
-        match action {
-            Some("install") => {
-                if let Some(rel) = latest {
-                    self.install_smapi(rel);
+        if let Some(m) = remove_mod {
+            if let Some(d) = &self.mods {
+                match mods::remove_for_target(&d.target, &m) {
+                    Ok(()) => self.set_status(format!("Removed mod {}.", m.name), false),
+                    Err(e) => self.set_status(e, true),
                 }
             }
+            self.refresh_mods();
+        }
+        if let Some((pname, on)) = plugin_toggle {
+            if let Some(d) = &self.mods
+                && let Err(e) = mods::set_skyrim_plugin_enabled(&d.target, &pname, on)
+            {
+                self.set_status(e, true);
+            }
+            self.refresh_mods();
+        }
+        if let Some((pname, delta)) = plugin_move {
+            if let Some(d) = &self.mods
+                && let Err(e) = mods::move_skyrim_plugin(&d.target, &pname, delta)
+            {
+                self.set_status(e, true);
+            }
+            self.refresh_mods();
+        }
+        match action {
+            Some("play") => self.play(&id),
+            Some("stop") => self.stop_game(&id),
+            Some("install") => {
+                if let Some(rel) = latest {
+                    self.install_loader(rel);
+                }
+            }
+            Some("pick-loader") => self.pick_loader_archive(loader),
             Some("recheck") => {
-                self.smapi.checking = true;
-                self.smapi.latest = None;
-                self.spawn(|| Msg::SmapiLatest(mods::fetch_latest_smapi()));
+                if let Some(d) = &self.mods {
+                    let target = d.target.clone();
+                    self.fetch_loader_release(id, target);
+                }
+            }
+            Some("enable-all") | Some("disable-all") => {
+                let enable = action == Some("enable-all");
+                if let Some(d) = &self.mods {
+                    let target = d.target.clone();
+                    let list = d.mods.clone();
+                    for m in list {
+                        if m.enabled != enable
+                            && let Err(e) = mods::set_enabled_for_target(&target, &m, enable)
+                        {
+                            self.set_status(format!("Couldn't change {}: {e}", m.name), true);
+                            break;
+                        }
+                    }
+                }
+                self.refresh_mods();
             }
             Some("browse") => self.pick_mods(false),
             Some("browse-folder") => self.pick_mods(true),
             Some("folder") => {
                 if let Some(d) = &self.mods {
                     let dir = d.target.mods_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    launch::open_path(&dir);
+                }
+            }
+            Some("data-folder") => {
+                if let Some(d) = &self.mods {
+                    let dir = d.target.data_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     launch::open_path(&dir);
                 }
@@ -2847,43 +3680,49 @@ impl eframe::App for App {
             || !self.prompts.is_empty()
             || self.activity.installing()
             || !self.activity.steam_running.is_empty()
-            || self.smapi.progress.is_some();
+            || self.loader.progress.is_some();
         ctx.request_repaint_after(Duration::from_secs(if busy { 3 } else { 30 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.check_mods_tab();
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.add_space(3.0);
-            self.status_bar(ui);
-            ui.add_space(1.0);
-        });
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Library => self.library_tab(ui),
-            Tab::Mods => self.mods_tab(ui),
-            Tab::Updates => self.updates_tab(ui),
-            Tab::Settings => self.settings_tab(ui),
-        });
+        egui::Panel::top("top")
+            .frame(theme::bar_frame(theme::BG_HEADER, true))
+            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status")
+            .frame(theme::bar_frame(theme::BG_HEADER, false))
+            .show(ui, |ui| self.status_bar(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BG_CANVAS).inner_margin(Margin::symmetric(18, 12)))
+            .show(ui, |ui| match self.tab {
+                Tab::Library => self.library_tab(ui),
+                Tab::Mods => self.mods_tab(ui),
+                Tab::Updates => self.updates_tab(ui),
+                Tab::Settings => self.settings_tab(ui),
+            });
         self.dialogs(&ctx);
+        theme::window_frame_and_resize(&ctx);
         if self.dirty {
             self.save();
         }
     }
 }
 
-/// Draws one game tile. Returns what the user clicked, if anything.
-fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_IMG_H + 42.0), Sense::click());
-    let img_rect = egui::Rect::from_min_size(rect.min, Vec2::new(CARD_W, CARD_IMG_H));
-    let painter = ui.painter_at(rect);
-    let hovered = resp.hovered();
-    painter.rect_filled(img_rect, 8.0, tile_color(&card.name));
+/// Paints a card's cover art (or initials fallback) inside `img_rect`.
+fn paint_card_cover(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    img_rect: egui::Rect,
+    name: &str,
+    art: Option<&Path>,
+) {
+    let radius = CornerRadius::same(12);
+    painter.rect_filled(img_rect, radius, tile_color(name));
 
     let mut is_cover = false;
-    if let Some(art) = &card.art {
-        let image = egui::Image::new(format!("file://{}", art.display())).corner_radius(8);
+    if let Some(art_path) = art {
+        let image = egui::Image::new(format!("file://{}", art_path.display())).corner_radius(12);
         if let Ok(poll) = image.load_for_size(ui.ctx(), img_rect.size())
             && let Some(size) = poll.size()
         {
@@ -2892,14 +3731,12 @@ fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
             let target = if is_cover {
                 img_rect
             } else if size.x <= 300.0 && (aspect - 1.0).abs() < 0.2 {
-                // An icon: show it in the upper part with the name under it.
                 let side = size.x.clamp(64.0, 112.0);
                 egui::Rect::from_center_size(
                     img_rect.center() - Vec2::new(0.0, 30.0),
                     Vec2::splat(side),
                 )
             } else {
-                // Landscape store header: full width, centered.
                 let h = CARD_W / aspect;
                 egui::Rect::from_center_size(
                     img_rect.center() - Vec2::new(0.0, 20.0),
@@ -2912,14 +3749,14 @@ fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
         painter.text(
             img_rect.center() - Vec2::new(0.0, 30.0),
             Align2::CENTER_CENTER,
-            initials(&card.name),
+            initials(name),
             FontId::proportional(44.0),
             Color32::from_white_alpha(200),
         );
     }
     if !is_cover {
         let galley = painter.layout(
-            card.name.clone(),
+            name.to_string(),
             FontId::proportional(15.0),
             Color32::WHITE,
             CARD_W - 20.0,
@@ -2930,9 +3767,137 @@ fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
         );
         painter.galley(pos, galley, Color32::WHITE);
     }
+}
+
+/// Cover-art card used in the Moddable Games Library grid.
+fn mod_library_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    edition_line: &str,
+    status_line: &str,
+    art: Option<&Path>,
+    loader_ok: bool,
+    running: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_IMG_H + 64.0), Sense::click());
+    let img_rect = egui::Rect::from_min_size(rect.min, Vec2::new(CARD_W, CARD_IMG_H));
+    let hovered = resp.hovered();
+    let painter = ui.painter_at(rect);
+    let radius = CornerRadius::same(12);
+
+    paint_card_cover(ui, &painter, img_rect, name, art);
+
+    if running {
+        painter.rect_filled(img_rect, radius, Color32::from_black_alpha(130));
+        painter.text(
+            img_rect.center(),
+            Align2::CENTER_CENTER,
+            "▶ Running",
+            FontId::proportional(17.0),
+            OK,
+        );
+    } else if hovered {
+        painter.rect_filled(img_rect, radius, Color32::from_black_alpha(120));
+        painter.circle_filled(img_rect.center(), 28.0, ACCENT);
+        painter.text(
+            img_rect.center(),
+            Align2::CENTER_CENTER,
+            "🔧",
+            FontId::proportional(24.0),
+            theme::ACCENT_TEXT,
+        );
+    }
+
+    painter.rect_stroke(
+        img_rect,
+        radius,
+        if hovered {
+            Stroke::new(2.0, ACCENT)
+        } else {
+            Stroke::new(1.0, theme::BORDER_SUBTLE)
+        },
+        StrokeKind::Outside,
+    );
+
+    let text_rect =
+        egui::Rect::from_min_max(egui::pos2(rect.left(), img_rect.bottom() + 6.0), rect.max);
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    text_ui.spacing_mut().item_spacing.y = 1.0;
+    text_ui.add(
+        egui::Label::new(
+            RichText::new(name)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        )
+        .truncate()
+        .selectable(false),
+    );
+    text_ui.add(
+        egui::Label::new(
+            RichText::new(edition_line)
+                .small()
+                .color(theme::TEXT_MUTED),
+        )
+        .truncate()
+        .selectable(false),
+    );
+    text_ui.add(
+        egui::Label::new(
+            RichText::new(status_line)
+                .small()
+                .color(if loader_ok { OK } else { ACCENT }),
+        )
+        .truncate()
+        .selectable(false),
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Draws one COSMIC-styled game tile. Returns what the user clicked, if anything.
+fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_IMG_H + 48.0), Sense::click());
+    let img_rect = egui::Rect::from_min_size(rect.min, Vec2::new(CARD_W, CARD_IMG_H));
+    let hovered = resp.hovered();
+
+    // Reserve clickable corner pills on hover (Mods / Properties) before painting the cover.
+    let mut action = None;
+    let mods_pill_rect = egui::Rect::from_min_size(
+        egui::pos2(img_rect.left() + 8.0, img_rect.top() + 8.0),
+        Vec2::new(62.0, 24.0),
+    );
+    let props_pill_rect = egui::Rect::from_min_size(
+        egui::pos2(img_rect.right() - 32.0, img_rect.top() + 8.0),
+        Vec2::new(24.0, 24.0),
+    );
+    let mods_resp = if card.moddable {
+        Some(ui.interact(
+            mods_pill_rect,
+            ui.scope_id().with(("card-mods", &card.id)),
+            Sense::click(),
+        ))
+    } else {
+        None
+    };
+    let props_resp = ui.interact(
+        props_pill_rect,
+        ui.scope_id().with(("card-props", &card.id)),
+        Sense::click(),
+    );
+    let any_hover = hovered
+        || props_resp.hovered()
+        || mods_resp.as_ref().is_some_and(egui::Response::hovered);
+
+    let painter = ui.painter_at(rect);
+    let radius = CornerRadius::same(12);
+    paint_card_cover(ui, &painter, img_rect, &card.name, card.art.as_deref());
 
     if card.missing {
-        painter.rect_filled(img_rect, 8.0, Color32::from_black_alpha(160));
+        painter.rect_filled(img_rect, radius, Color32::from_black_alpha(170));
         painter.text(
             img_rect.center(),
             Align2::CENTER_CENTER,
@@ -2941,7 +3906,7 @@ fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
             ERROR,
         );
     } else if card.running {
-        painter.rect_filled(img_rect, 8.0, Color32::from_black_alpha(120));
+        painter.rect_filled(img_rect, radius, Color32::from_black_alpha(130));
         painter.text(
             img_rect.center(),
             Align2::CENTER_CENTER,
@@ -2950,52 +3915,122 @@ fn game_card(ui: &mut egui::Ui, card: &CardView) -> Option<CardAction> {
             } else {
                 "▶ Running"
             },
-            FontId::proportional(18.0),
+            FontId::proportional(17.0),
             if card.stopping { ERROR } else { OK },
         );
-    } else if hovered {
-        painter.rect_filled(img_rect, 8.0, Color32::from_black_alpha(110));
-        painter.circle_filled(img_rect.center(), 30.0, ACCENT);
+    } else if any_hover {
+        painter.rect_filled(img_rect, radius, Color32::from_black_alpha(115));
+        painter.circle_filled(img_rect.center(), 28.0, ACCENT);
         painter.text(
-            img_rect.center() + Vec2::new(3.0, 0.0),
+            img_rect.center() + Vec2::new(2.0, 0.0),
             Align2::CENTER_CENTER,
             "▶",
-            FontId::proportional(28.0),
-            Color32::BLACK,
-        );
-    }
-    if hovered {
-        painter.rect_stroke(
-            img_rect,
-            8.0,
-            egui::Stroke::new(2.0, ACCENT),
-            egui::StrokeKind::Outside,
+            FontId::proportional(25.0),
+            theme::ACCENT_TEXT,
         );
     }
 
+    // Show clickable Mod badge + Properties gear pill on hover (or subtle Mod indicator at rest).
+    if let Some(mresp) = &mods_resp {
+        let pill_fill = if mresp.hovered() {
+            ACCENT
+        } else if any_hover {
+            Color32::from_rgba_unmultiplied(24, 28, 34, 225)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 28, 34, 185)
+        };
+        let text_col = if mresp.hovered() {
+            theme::ACCENT_TEXT
+        } else {
+            ACCENT
+        };
+        painter.rect_filled(mods_pill_rect, CornerRadius::same(255), pill_fill);
+        painter.rect_stroke(
+            mods_pill_rect,
+            CornerRadius::same(255),
+            Stroke::new(1.0, ACCENT.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            mods_pill_rect.center(),
+            Align2::CENTER_CENTER,
+            "🔧 Mods",
+            FontId::proportional(11.5),
+            text_col,
+        );
+    }
+    if any_hover {
+        let p_fill = if props_resp.hovered() {
+            theme::BG_CONTROL_HOVER
+        } else {
+            Color32::from_rgba_unmultiplied(24, 28, 34, 220)
+        };
+        painter.rect_filled(props_pill_rect, CornerRadius::same(255), p_fill);
+        painter.rect_stroke(
+            props_pill_rect,
+            CornerRadius::same(255),
+            Stroke::new(1.0, theme::BORDER_STRONG),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            props_pill_rect.center(),
+            Align2::CENTER_CENTER,
+            "⚙",
+            FontId::proportional(13.0),
+            theme::TEXT_PRIMARY,
+        );
+    }
+
+    painter.rect_stroke(
+        img_rect,
+        radius,
+        if any_hover {
+            Stroke::new(2.0, ACCENT)
+        } else {
+            Stroke::new(1.0, theme::BORDER_SUBTLE)
+        },
+        StrokeKind::Outside,
+    );
+
     let text_rect =
-        egui::Rect::from_min_max(egui::pos2(rect.left(), img_rect.bottom() + 4.0), rect.max);
-    // A detached child UI: draws inside the card without moving the row's cursor.
+        egui::Rect::from_min_max(egui::pos2(rect.left(), img_rect.bottom() + 6.0), rect.max);
     let mut text_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(text_rect)
             .layout(Layout::top_down(Align::Min)),
     );
-    text_ui.spacing_mut().item_spacing.y = 0.0;
+    text_ui.spacing_mut().item_spacing.y = 1.0;
     text_ui.add(
-        egui::Label::new(RichText::new(&card.name).strong())
-            .truncate()
-            .selectable(false),
+        egui::Label::new(
+            RichText::new(&card.name)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        )
+        .truncate()
+        .selectable(false),
     );
     text_ui.add(
-        egui::Label::new(RichText::new(&card.subtitle).small().weak())
-            .truncate()
-            .selectable(false),
+        egui::Label::new(
+            RichText::new(&card.subtitle)
+                .small()
+                .color(theme::TEXT_MUTED),
+        )
+        .truncate()
+        .selectable(false),
     );
 
-    let mut action = None;
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.clicked() {
+    if mods_resp
+        .as_ref()
+        .is_some_and(|r| r.clone().on_hover_cursor(egui::CursorIcon::PointingHand).clicked())
+    {
+        action = Some(CardAction::Mods(card.id.clone()));
+    } else if props_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        action = Some(CardAction::Props(card.id.clone()));
+    } else if resp.clicked() {
         action = Some(CardAction::Play(card.id.clone()));
     }
     resp.context_menu(|ui| {
@@ -3072,16 +4107,7 @@ fn runner_combo(
 }
 
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::group(ui.style())
-        .inner_margin(12.0)
-        .corner_radius(8.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(16.0).strong());
-            ui.add_space(4.0);
-            body(ui);
-        });
-    ui.add_space(10.0);
+    theme::section(ui, title, body);
 }
 
 /// A name for a picked file: the .exe's product name, else its folder, else the file name.

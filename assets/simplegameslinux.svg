@@ -1,16 +1,40 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#1f3b57"/>
-      <stop offset="1" stop-color="#0f1a26"/>
+    <linearGradient id="bezel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8791A3"/>
+      <stop offset="0.5" stop-color="#3F4654"/>
+      <stop offset="1" stop-color="#6B7587"/>
+    </linearGradient>
+    <radialGradient id="plate" cx="0.5" cy="0.46" r="0.62">
+      <stop offset="0" stop-color="#3A414F"/>
+      <stop offset="0.65" stop-color="#20252E"/>
+      <stop offset="1" stop-color="#14171E"/>
+    </radialGradient>
+    <linearGradient id="shell" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#667288"/>
+      <stop offset="0.45" stop-color="#353D4D"/>
+      <stop offset="1" stop-color="#1D222D"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
-  <path d="M70 92h116c22 0 36 16 40 38l10 52c3 17-15 27-28 16l-30-26H78l-30 26c-13 11-31 1-28-16l10-52c4-22 18-38 40-38z" fill="#66c0f4"/>
-  <rect x="62" y="122" width="44" height="14" rx="5" fill="#0f1a26"/>
-  <rect x="77" y="107" width="14" height="44" rx="5" fill="#0f1a26"/>
-  <circle cx="168" cy="114" r="10" fill="#0f1a26"/>
-  <circle cx="190" cy="136" r="10" fill="#0f1a26"/>
-  <circle cx="146" cy="136" r="10" fill="#0f1a26"/>
-  <circle cx="168" cy="158" r="10" fill="#0f1a26"/>
+  <rect x="4" y="4" width="248" height="248" rx="54" fill="url(#bezel)"/>
+  <rect x="13" y="13" width="230" height="230" rx="46" fill="url(#plate)" stroke="#6EE0EE" stroke-width="4"/>
+  <!-- Controller body -->
+  <path d="M74 74h108c20 0 34 15 39 39l10 52c3 19-12 31-26 20l-28-23H79l-28 23c-14 11-29-1-26-20l10-52c5-24 19-39 39-39z" fill="url(#shell)" stroke="#10131A" stroke-width="3" stroke-linejoin="round"/>
+  <!-- Cyan grip accents -->
+  <path d="M40 124c16 6 24 24 14 58" fill="none" stroke="#7AE8F5" stroke-width="4" stroke-linecap="round"/>
+  <path d="M216 124c-16 6-24 24-14 58" fill="none" stroke="#7AE8F5" stroke-width="4" stroke-linecap="round"/>
+  <!-- Center light bar -->
+  <rect x="112" y="90" width="32" height="6" rx="3" fill="#7AE8F5"/>
+  <!-- D-Pad -->
+  <path d="M68 94h12v10h10v12H80v10H68v-10H58v-12h10z" fill="#171B24" stroke="#7AE8F5" stroke-width="3" stroke-linejoin="round"/>
+  <!-- Thumbsticks -->
+  <circle cx="96" cy="144" r="14" fill="#14171F" stroke="#7AE8F5" stroke-width="3.5"/>
+  <circle cx="96" cy="144" r="6" fill="#323A4A"/>
+  <circle cx="160" cy="144" r="14" fill="#14171F" stroke="#7AE8F5" stroke-width="3.5"/>
+  <circle cx="160" cy="144" r="6" fill="#323A4A"/>
+  <!-- Ember-orange face buttons -->
+  <circle cx="184" cy="96" r="8" fill="#14171F" stroke="#F08F5C" stroke-width="3"/>
+  <circle cx="200" cy="112" r="8" fill="#14171F" stroke="#F08F5C" stroke-width="3"/>
+  <circle cx="168" cy="112" r="8" fill="#14171F" stroke="#F08F5C" stroke-width="3"/>
+  <circle cx="184" cy="128" r="8" fill="#14171F" stroke="#F08F5C" stroke-width="3"/>
 </svg>

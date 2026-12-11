@@ -35,11 +35,18 @@ done
 [ "$(id -u)" -ne 0 ] || die "Run this as your normal user, not with sudo. It asks for your password when it needs it."
 
 refresh_menus() {
+    touch -c "$DATA_HOME/icons/hicolor" 2>/dev/null || true
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$DATA_HOME/applications" 2>/dev/null || true
     fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -q -t "$DATA_HOME/icons/hicolor" 2>/dev/null || true
+        gtk-update-icon-cache -f -q -t "$DATA_HOME/icons/hicolor" 2>/dev/null || true
+    fi
+    rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/icon-cache.kcache" 2>/dev/null || true
+    if command -v kbuildsycoca6 >/dev/null 2>&1; then
+        kbuildsycoca6 >/dev/null 2>&1 || true
+    elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+        kbuildsycoca5 >/dev/null 2>&1 || true
     fi
 }
 
@@ -185,7 +192,7 @@ Name=SimpleGamesLinux
 GenericName=Game Launcher
 Comment=Play your Windows and Linux games from one place
 Exec=$BIN_DIR/$APP
-Icon=$APP
+Icon=$ICON_PNG
 Terminal=false
 Categories=Game;
 Keywords=games;launcher;wine;proton;steam;exe;

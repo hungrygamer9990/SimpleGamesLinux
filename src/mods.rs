@@ -1,31 +1,86 @@
-//! Mod support for games we recognize. First up: Stardew Valley with SMAPI.
+//! Mod support for games we recognize:
+//! - Stardew Valley with SMAPI
+//! - The Elder Scrolls V: Skyrim (Special/Anniversary Edition, Legendary Edition, VR) with SKSE
 //!
-//! SMAPI's installer zip (from GitHub) holds `internal/<os>/install.dat`, itself a zip of
-//! the files that go into the game folder. We do what its installer does, without its
-//! terminal window: copy those files in, swap in SMAPI's launcher on Linux, and add the
-//! bundled mods. Mods are folders with a `manifest.json`, in the game's `Mods` folder;
-//! SMAPI skips folders whose name starts with a dot, which is how a mod gets turned off.
+//! Stardew Valley mods sit as folders with `manifest.json` in `Mods/`; SMAPI skips folders
+//! whose name starts with a dot, which is how a mod gets turned off.
+//!
+//! Skyrim mods are staged under `.sgl-skyrim-mods/` and deployed into `Data/` with tracked
+//! file lists so mods can be toggled on/off cleanly, alongside `plugins.txt` activation
+//! inside the game's Wine/Proton prefix and SKSE loader management.
 
 use crate::model::{Game, GameKind};
 use crate::net;
 use crate::steam;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 pub const STARDEW_APPID: u32 = 413150;
+pub const SKYRIM_SE_APPID: u32 = 489830;
+pub const SKYRIM_LE_APPID: u32 = 72850;
+pub const SKYRIM_VR_APPID: u32 = 611670;
+
+const SKYRIM_STAGE_DIR: &str = ".sgl-skyrim-mods";
+const SKYRIM_META_FILE: &str = ".sgl-mod.json";
+const UNPACK: &str = ".sgl-unpack";
 
 /// Games with mod support.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moddable {
     StardewValley,
+    SkyrimSE,
+    SkyrimLE,
+    SkyrimVR,
 }
 
 impl Moddable {
+    pub fn is_skyrim(self) -> bool {
+        matches!(
+            self,
+            Moddable::SkyrimSE | Moddable::SkyrimLE | Moddable::SkyrimVR
+        )
+    }
+
+    pub fn edition_label(self) -> &'static str {
+        match self {
+            Moddable::StardewValley => "Stardew Valley",
+            Moddable::SkyrimSE => "Skyrim Special Edition",
+            Moddable::SkyrimLE => "Skyrim (Legendary)",
+            Moddable::SkyrimVR => "Skyrim VR",
+        }
+    }
+
     pub fn loader(self) -> &'static str {
         match self {
             Moddable::StardewValley => "SMAPI",
+            Moddable::SkyrimSE => "SKSE64",
+            Moddable::SkyrimLE => "SKSE",
+            Moddable::SkyrimVR => "SKSEVR",
         }
+    }
+
+    pub fn loader_exe(self) -> &'static str {
+        match self {
+            Moddable::StardewValley => "StardewModdingAPI.exe",
+            Moddable::SkyrimSE => "skse64_loader.exe",
+            Moddable::SkyrimLE => "skse_loader.exe",
+            Moddable::SkyrimVR => "sksevr_loader.exe",
+        }
+    }
+
+    fn game_exe_name(self) -> &'static str {
+        match self {
+            Moddable::StardewValley => "Stardew Valley.exe",
+            Moddable::SkyrimSE => "SkyrimSE.exe",
+            Moddable::SkyrimLE => "TESV.exe",
+            Moddable::SkyrimVR => "SkyrimVR.exe",
+        }
+    }
+
+    fn uses_star_plugins_txt(self) -> bool {
+        matches!(self, Moddable::SkyrimSE | Moddable::SkyrimVR)
     }
 }
 
@@ -43,84 +98,281 @@ pub struct ModTarget {
     pub game: Moddable,
     pub dir: PathBuf,
     pub platform: Platform,
-    /// Steam starts it, not us (matters for how SMAPI gets launched).
+    /// Steam starts it, not us (matters for how the mod loader gets launched).
     pub via_steam: bool,
+    /// Wine/Proton prefix (`drive_c` parent), when known (needed for Skyrim `plugins.txt`).
+    pub prefix: Option<PathBuf>,
 }
 
 impl ModTarget {
     pub fn mods_dir(&self) -> PathBuf {
-        self.dir.join("Mods")
+        if self.game.is_skyrim() {
+            self.dir.join(SKYRIM_STAGE_DIR)
+        } else {
+            self.dir.join("Mods")
+        }
     }
 
-    /// SMAPI's version, if it's installed.
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.join("Data")
+    }
+
+    /// Game binary version (helpful for matching SKSE builds on Skyrim).
+    pub fn game_version(&self) -> Option<String> {
+        if !self.game.is_skyrim() {
+            return None;
+        }
+        pe_version(&self.dir.join(self.game.game_exe_name()))
+    }
+
+    /// Mod loader's version, if installed.
     pub fn loader_version(&self) -> Option<String> {
-        smapi_version(&self.dir)
+        match self.game {
+            Moddable::StardewValley => smapi_version(&self.dir),
+            Moddable::SkyrimSE | Moddable::SkyrimLE | Moddable::SkyrimVR => {
+                skse_version(&self.dir, self.game)
+            }
+        }
     }
 
-    /// What to run instead of the game to start it with SMAPI (None if not installed).
+    /// What to run instead of the game to start it with mods (None if loader not installed).
     pub fn modded_exe(&self) -> Option<PathBuf> {
-        let exe = match self.platform {
-            Platform::Windows => self.dir.join("StardewModdingAPI.exe"),
-            Platform::Linux => self.dir.join("StardewModdingAPI"),
+        let exe = match (self.game, self.platform) {
+            (Moddable::StardewValley, Platform::Windows) => self.dir.join("StardewModdingAPI.exe"),
+            (Moddable::StardewValley, Platform::Linux) => self.dir.join("StardewModdingAPI"),
+            (g, _) if g.is_skyrim() => self.dir.join(g.loader_exe()),
+            _ => return None,
         };
         exe.is_file().then_some(exe)
     }
 
-    /// The game without mods. On Linux SMAPI's launcher took over the StardewValley
-    /// script (which start.sh runs too), so the plain game is the backed-up original.
+    /// The game without mods. On Linux Stardew, SMAPI took over the StardewValley script,
+    /// so the plain game is the backed-up original. On Skyrim, launching the regular exe
+    /// skips SKSE.
     pub fn plain_exe(&self) -> Option<PathBuf> {
-        let original = self.dir.join("StardewValley-original");
-        (self.platform == Platform::Linux && original.is_file()).then_some(original)
+        if self.game == Moddable::StardewValley && self.platform == Platform::Linux {
+            let original = self.dir.join("StardewValley-original");
+            original.is_file().then_some(original)
+        } else {
+            None
+        }
     }
 
-    /// For the Windows build on Steam: launch options that make Steam start SMAPI.
-    /// (The Linux build needs none: SMAPI replaces its StardewValley launch script.)
+    /// Launch options for Steam (Windows builds under Proton) so Steam starts the loader.
     pub fn steam_launch_options(&self) -> Option<&'static str> {
-        (self.via_steam && self.platform == Platform::Windows).then_some(
-            r#"bash -c 'exec "${@/Stardew Valley.exe/StardewModdingAPI.exe}"' -- %command%"#,
-        )
+        if !self.via_steam || self.platform != Platform::Windows {
+            return None;
+        }
+        match self.game {
+            Moddable::StardewValley => Some(
+                r#"bash -c 'exec "${@/Stardew Valley.exe/StardewModdingAPI.exe}"' -- %command%"#,
+            ),
+            Moddable::SkyrimSE => Some(
+                r#"bash -c 'a=("$@"); a=("${a[@]/SkyrimSELauncher.exe/skse64_loader.exe}"); a=("${a[@]/SkyrimSE.exe/skse64_loader.exe}"); exec "${a[@]}"' -- %command%"#,
+            ),
+            Moddable::SkyrimLE => Some(
+                r#"bash -c 'a=("$@"); a=("${a[@]/SkyrimLauncher.exe/skse_loader.exe}"); a=("${a[@]/TESV.exe/skse_loader.exe}"); exec "${a[@]}"' -- %command%"#,
+            ),
+            Moddable::SkyrimVR => Some(
+                r#"bash -c 'exec "${@/SkyrimVR.exe/sksevr_loader.exe}"' -- %command%"#,
+            ),
+        }
+    }
+
+    pub fn is_gog_skyrim(&self) -> bool {
+        if self.game != Moddable::SkyrimSE {
+            return false;
+        }
+        if self.dir.join("Galaxy64.dll").is_file() {
+            return true;
+        }
+        std::fs::read_dir(&self.dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                n.starts_with("goggame-") && (n.ends_with(".info") || n.ends_with(".dll"))
+            })
+    }
+
+    /// Path to `plugins.txt` inside the game's Wine/Proton prefix (Skyrim only).
+    pub fn plugins_txt_path(&self) -> Option<PathBuf> {
+        if !self.game.is_skyrim() {
+            return None;
+        }
+        let prefix = self.prefix.as_ref()?;
+        let users_dir = prefix.join("drive_c/users");
+        if !users_dir.is_dir() {
+            return None;
+        }
+        let user_dir = pick_wine_user_dir(&users_dir)?;
+        let local = user_dir.join("AppData/Local");
+        let folder = match self.game {
+            Moddable::SkyrimSE => {
+                if self.is_gog_skyrim() || local.join("Skyrim Special Edition GOG").is_dir() {
+                    "Skyrim Special Edition GOG"
+                } else {
+                    "Skyrim Special Edition"
+                }
+            }
+            Moddable::SkyrimLE => "Skyrim",
+            Moddable::SkyrimVR => "Skyrim VR",
+            Moddable::StardewValley => return None,
+        };
+        Some(local.join(folder).join("plugins.txt"))
     }
 }
 
-/// Is this library entry a game we can mod? Looks at its files, not just its name.
+fn pick_wine_user_dir(users_dir: &Path) -> Option<PathBuf> {
+    let steamuser = users_dir.join("steamuser");
+    if steamuser.is_dir() {
+        return Some(steamuser);
+    }
+    let Ok(entries) = std::fs::read_dir(users_dir) else {
+        return None;
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .find(|p| {
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            !matches!(name.as_str(), "public" | "all users" | "default")
+        })
+}
+
+/// Is this library entry a game we can mod? Looks at actual files on disk, not just its name.
 pub fn detect(game: &Game, steam_roots: &[PathBuf]) -> Option<ModTarget> {
     match &game.kind {
-        GameKind::Steam { appid } if *appid == STARDEW_APPID => {
-            let dir = steam::installed_games(steam_roots)
-                .into_iter()
-                .find(|a| a.appid == STARDEW_APPID)?
-                .install_dir;
-            let platform = stardew_platform(&dir, None)?;
-            Some(ModTarget {
-                game: Moddable::StardewValley,
-                dir,
-                platform,
-                via_steam: true,
-            })
-        }
-        GameKind::Steam { .. } => None,
-        GameKind::Windows { exe, .. } | GameKind::Native { exe } => {
-            let wants = match game.kind {
-                GameKind::Windows { .. } => Platform::Windows,
-                _ => Platform::Linux,
-            };
-            // The exe is usually in the game folder; GOG's Linux build starts from a
-            // start.sh next to game/.
-            exe.ancestors()
-                .skip(1)
-                .take(3)
-                .flat_map(|dir| [dir.to_path_buf(), dir.join("game")])
-                .find_map(|dir| {
-                    let platform = stardew_platform(&dir, Some(wants))?;
+        GameKind::Steam { appid } => {
+            let apps = steam::installed_games(steam_roots);
+            let app = apps.into_iter().find(|a| a.appid == *appid)?;
+            let dir = app.install_dir;
+            match *appid {
+                STARDEW_APPID => {
+                    let platform = stardew_platform(&dir, None)?;
                     Some(ModTarget {
                         game: Moddable::StardewValley,
                         dir,
                         platform,
-                        via_steam: false,
+                        via_steam: true,
+                        prefix: None,
                     })
+                }
+                SKYRIM_SE_APPID => detect_skyrim_steam(Moddable::SkyrimSE, dir, *appid, steam_roots),
+                SKYRIM_LE_APPID => detect_skyrim_steam(Moddable::SkyrimLE, dir, *appid, steam_roots),
+                SKYRIM_VR_APPID => detect_skyrim_steam(Moddable::SkyrimVR, dir, *appid, steam_roots),
+                _ => None,
+            }
+        }
+        GameKind::Windows { exe, prefix } => {
+            // Check Stardew Valley first.
+            if let Some(target) = detect_stardew_nonsteam(exe, Platform::Windows, Some(prefix)) {
+                return Some(target);
+            }
+            // Then check Skyrim editions.
+            exe.ancestors().skip(1).take(3).find_map(|dir| {
+                let kind = skyrim_edition_in(dir)?;
+                Some(ModTarget {
+                    game: kind,
+                    dir: dir.to_path_buf(),
+                    platform: Platform::Windows,
+                    via_steam: false,
+                    prefix: Some(prefix.clone()),
                 })
+            })
+        }
+        GameKind::Native { exe } => detect_stardew_nonsteam(exe, Platform::Linux, None),
+    }
+}
+
+fn detect_skyrim_steam(
+    edition: Moddable,
+    dir: PathBuf,
+    appid: u32,
+    steam_roots: &[PathBuf],
+) -> Option<ModTarget> {
+    if !has_skyrim_files(&dir, edition) {
+        return None;
+    }
+    let prefix = find_steam_compat_prefix(&dir, appid, steam_roots);
+    Some(ModTarget {
+        game: edition,
+        dir,
+        platform: Platform::Windows,
+        via_steam: true,
+        prefix,
+    })
+}
+
+fn find_steam_compat_prefix(
+    install_dir: &Path,
+    appid: u32,
+    steam_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    // install_dir is typically <lib>/steamapps/common/<Game>
+    if let Some(steamapps) = install_dir.parent().and_then(|p| p.parent()) {
+        let pfx = steamapps
+            .join("compatdata")
+            .join(appid.to_string())
+            .join("pfx");
+        if pfx.join("drive_c").is_dir() {
+            return Some(pfx);
         }
     }
+    for root in steam_roots {
+        for lib in steam::library_folders(root) {
+            let pfx = lib
+                .join("steamapps/compatdata")
+                .join(appid.to_string())
+                .join("pfx");
+            if pfx.join("drive_c").is_dir() {
+                return Some(pfx);
+            }
+        }
+    }
+    None
+}
+
+fn detect_stardew_nonsteam(
+    exe: &Path,
+    wants: Platform,
+    prefix: Option<&Path>,
+) -> Option<ModTarget> {
+    // The exe is usually in the game folder; GOG's Linux build starts from a start.sh next to game/.
+    exe.ancestors()
+        .skip(1)
+        .take(3)
+        .flat_map(|dir| [dir.to_path_buf(), dir.join("game")])
+        .find_map(|dir| {
+            let platform = stardew_platform(&dir, Some(wants))?;
+            Some(ModTarget {
+                game: Moddable::StardewValley,
+                dir,
+                platform,
+                via_steam: false,
+                prefix: prefix.map(Path::to_path_buf),
+            })
+        })
+}
+
+fn skyrim_edition_in(dir: &Path) -> Option<Moddable> {
+    for edition in [Moddable::SkyrimSE, Moddable::SkyrimVR, Moddable::SkyrimLE] {
+        if has_skyrim_files(dir, edition) {
+            return Some(edition);
+        }
+    }
+    None
+}
+
+fn has_skyrim_files(dir: &Path, edition: Moddable) -> bool {
+    dir.join(edition.game_exe_name()).is_file() && dir.join("Data/Skyrim.esm").is_file()
 }
 
 /// A Stardew Valley folder holds "Stardew Valley.dll" (1.5.5 and later), next to
@@ -141,10 +393,10 @@ fn stardew_platform(dir: &Path, wants: Option<Platform>) -> Option<Platform> {
     }
 }
 
-/// SMAPI's version from StardewModdingAPI.dll's version info ("4.5.2").
-pub fn smapi_version(dir: &Path) -> Option<String> {
+/// Reads fixed product/file version from a PE binary (`"1.6.1170.0"` or `"4.5.2"`).
+fn pe_version(path: &Path) -> Option<String> {
     use pelite::PeFile;
-    let bytes = std::fs::read(dir.join("StardewModdingAPI.dll")).ok()?;
+    let bytes = std::fs::read(path).ok()?;
     let pe = PeFile::from_bytes(&bytes).ok()?;
     let fixed = pe.resources().ok()?.version_info().ok()?.fixed()?;
     let v = fixed.dwProductVersion;
@@ -152,13 +404,70 @@ pub fn smapi_version(dir: &Path) -> Option<String> {
     if v.Build != 0 {
         s.push_str(&format!(".{}", v.Build));
     }
+    if s == "0.0.0" {
+        let fv = fixed.dwFileVersion;
+        let mut fs = format!("{}.{}.{}", fv.Major, fv.Minor, fv.Patch);
+        if fv.Build != 0 {
+            fs.push_str(&format!(".{}", fv.Build));
+        }
+        return (fs != "0.0.0").then_some(fs);
+    }
     Some(s)
+}
+
+/// SMAPI's version from StardewModdingAPI.dll's version info ("4.5.2").
+pub fn smapi_version(dir: &Path) -> Option<String> {
+    pe_version(&dir.join("StardewModdingAPI.dll"))
+}
+
+/// SKSE's version from `.sgl-skse-version`, its loader exe PE info, or DLL filenames.
+pub fn skse_version(dir: &Path, edition: Moddable) -> Option<String> {
+    let loader = dir.join(edition.loader_exe());
+    if !loader.is_file() {
+        return None;
+    }
+    if let Ok(v) = std::fs::read_to_string(dir.join(".sgl-skse-version")) {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    let normalize_skse_pe = |s: String| -> String {
+        // SKSE binaries commonly store 2.2.6 as 0.2.2.6 in PE version info.
+        if let Some(rest) = s.strip_prefix("0.")
+            && rest.split('.').count() == 3
+        {
+            return rest.to_string();
+        }
+        s
+    };
+    if let Some(v) = pe_version(&loader) {
+        return Some(normalize_skse_pe(v));
+    }
+    // Fallback: look for `skse64_*.dll` / `skse_*.dll` / `sksevr_*.dll` next to it.
+    let prefix = match edition {
+        Moddable::SkyrimSE => "skse64_",
+        Moddable::SkyrimLE => "skse_",
+        Moddable::SkyrimVR => "sksevr_",
+        Moddable::StardewValley => return None,
+    };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with(prefix) && name.ends_with(".dll") {
+                return pe_version(&e.path())
+                    .map(normalize_skse_pe)
+                    .or_else(|| Some("installed".into()));
+            }
+        }
+    }
+    Some("installed".into())
 }
 
 // ---------- installing SMAPI ----------
 
 #[derive(Clone, Debug)]
-pub struct SmapiRelease {
+pub struct LoaderRelease {
     pub tag: String,
     pub url: String,
     pub size: u64,
@@ -178,28 +487,139 @@ struct GhAsset {
 }
 
 /// SMAPI's newest release on GitHub (Pathoschild/SMAPI).
-pub fn fetch_latest_smapi() -> Result<SmapiRelease, String> {
+pub fn fetch_latest_smapi() -> Result<LoaderRelease, String> {
     let rel: GhRelease =
         net::get_json("https://api.github.com/repos/Pathoschild/SMAPI/releases/latest")?;
     pick_smapi(rel)
 }
 
-fn pick_smapi(rel: GhRelease) -> Result<SmapiRelease, String> {
+fn pick_smapi(rel: GhRelease) -> Result<LoaderRelease, String> {
     let asset = rel
         .assets
         .into_iter()
         .find(|a| a.name.ends_with("-installer.zip") && !a.name.contains("developers"))
         .ok_or_else(|| format!("SMAPI {} has no installer download", rel.tag_name))?;
-    Ok(SmapiRelease {
+    Ok(LoaderRelease {
         tag: rel.tag_name,
         url: asset.browser_download_url,
         size: asset.size,
     })
 }
 
+/// Fetches the matching SKSE build URL from skse.silverlock.org.
+pub fn fetch_latest_skse(target: &ModTarget) -> Result<LoaderRelease, String> {
+    let html = net::get_text("https://skse.silverlock.org/")
+        .map_err(|e| format!("couldn't reach skse.silverlock.org: {e}"))?;
+    let game_ver = target.game_version();
+    let is_gog = target.is_gog_skyrim();
+    pick_skse_from_html(&html, target.game, game_ver.as_deref(), is_gog)
+}
+
+fn pick_skse_from_html(
+    html: &str,
+    edition: Moddable,
+    game_ver: Option<&str>,
+    is_gog: bool,
+) -> Result<LoaderRelease, String> {
+    let links = extract_hrefs(html);
+    let wanted_prefix = match edition {
+        Moddable::SkyrimSE => "skse64_",
+        Moddable::SkyrimLE => "skse_1_",
+        Moddable::SkyrimVR => "sksevr_",
+        Moddable::StardewValley => return Err("not a Skyrim edition".into()),
+    };
+
+    let archives: Vec<&str> = links
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            let file = l.rsplit('/').next().unwrap_or(l).to_lowercase();
+            file.starts_with(wanted_prefix) && file.ends_with(".7z")
+        })
+        .collect();
+
+    if archives.is_empty() {
+        return Err("couldn't find an SKSE download link on skse.silverlock.org".into());
+    }
+
+    let picked = match edition {
+        Moddable::SkyrimSE => {
+            if game_ver.is_some_and(|v| v.starts_with("1.5.97")) {
+                archives
+                    .iter()
+                    .find(|l| l.contains("2_00_"))
+                    .copied()
+                    .or_else(|| archives.first().copied())
+            } else if is_gog || game_ver.is_some_and(|v| v.starts_with("1.6.1179")) {
+                archives
+                    .iter()
+                    .find(|l| l.to_lowercase().contains("_gog.7z"))
+                    .copied()
+                    .or_else(|| archives.first().copied())
+            } else {
+                archives
+                    .iter()
+                    .find(|l| {
+                        let lower = l.to_lowercase();
+                        !lower.contains("_gog") && !lower.contains("_epic")
+                    })
+                    .copied()
+                    .or_else(|| archives.first().copied())
+            }
+        }
+        Moddable::SkyrimLE | Moddable::SkyrimVR => archives.first().copied(),
+        Moddable::StardewValley => None,
+    }
+    .ok_or("no matching SKSE archive found")?;
+
+    let url = if picked.starts_with("http://") || picked.starts_with("https://") {
+        picked.to_string()
+    } else {
+        format!("https://skse.silverlock.org/{}", picked.trim_start_matches('/'))
+    };
+    let file_name = picked.rsplit('/').next().unwrap_or(picked);
+    let tag = parse_skse_tag(file_name);
+    Ok(LoaderRelease { tag, url, size: 0 })
+}
+
+fn extract_hrefs(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = html.to_lowercase();
+    let mut idx = 0;
+    while let Some(pos) = lower[idx..].find("href=") {
+        let start = idx + pos + 5;
+        let rest = &html[start..];
+        let mut chars = rest.chars();
+        if let Some(quote @ ('"' | '\'')) = chars.next() {
+            let body = &rest[1..];
+            if let Some(end) = body.find(quote) {
+                out.push(body[..end].to_string());
+                idx = start + 1 + end + 1;
+                continue;
+            }
+        }
+        idx = start;
+    }
+    out
+}
+
+fn parse_skse_tag(file_name: &str) -> String {
+    let stem = file_name.strip_suffix(".7z").unwrap_or(file_name);
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 4 {
+        let nums: Vec<&str> = parts[1..4]
+            .iter()
+            .map(|p| p.trim_start_matches('0'))
+            .map(|p| if p.is_empty() { "0" } else { p })
+            .collect();
+        return nums.join(".");
+    }
+    stem.to_string()
+}
+
 /// Downloads SMAPI and installs it into the game folder. Returns the installed version.
 pub fn install_smapi(
-    rel: &SmapiRelease,
+    rel: &LoaderRelease,
     target: &ModTarget,
     scratch: &Path,
     progress: impl Fn(u64, u64),
@@ -210,28 +630,7 @@ pub fn install_smapi(
     std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
     let zip_path = scratch.join(format!("SMAPI-{}-installer.zip", rel.tag));
     let result = (|| {
-        let resp = net::download_agent()
-            .get(&rel.url)
-            .call()
-            .map_err(|e| format!("download failed: {e}"))?;
-        let total = resp.body().content_length().unwrap_or(rel.size);
-        let mut reader = resp.into_body().into_reader();
-        let mut file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut done = 0u64;
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("download failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("disk write failed: {e}"))?;
-            done += n as u64;
-            progress(done, total);
-        }
-        drop(file);
+        download_to_file(&rel.url, rel.size, &zip_path, progress)?;
         install_from_zip(
             std::fs::File::open(&zip_path).map_err(|e| e.to_string())?,
             target,
@@ -240,6 +639,127 @@ pub fn install_smapi(
     })();
     let _ = std::fs::remove_file(&zip_path);
     result
+}
+
+/// Downloads SKSE and installs it into the Skyrim folder. Returns the installed version.
+pub fn install_skse(
+    rel: &LoaderRelease,
+    target: &ModTarget,
+    scratch: &Path,
+    progress: impl Fn(u64, u64),
+) -> Result<String, String> {
+    if !target.game.is_skyrim() {
+        return Err("Not a Skyrim install.".into());
+    }
+    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
+    let archive_path = scratch.join(format!("skse-{}.7z", rel.tag));
+    let result = (|| {
+        download_to_file(&rel.url, rel.size, &archive_path, progress)?;
+        let ver = install_skse_from_archive(&archive_path, target)?;
+        let recorded = if ver == "installed" {
+            rel.tag.clone()
+        } else {
+            ver
+        };
+        let _ = std::fs::write(target.dir.join(".sgl-skse-version"), &recorded);
+        Ok(recorded)
+    })();
+    let _ = std::fs::remove_file(&archive_path);
+    result
+}
+
+/// Installs SKSE from a local `.7z` or `.zip` archive into `target.dir`.
+pub fn install_skse_from_archive(archive: &Path, target: &ModTarget) -> Result<String, String> {
+    if !target.game.is_skyrim() {
+        return Err("Not a Skyrim install.".into());
+    }
+    let unpack = target
+        .dir
+        .join(format!("{UNPACK}-skse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&unpack);
+    std::fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
+
+    let res = (|| {
+        let lower = archive.to_string_lossy().to_lowercase();
+        if lower.ends_with(".7z") {
+            sevenz_rust2::decompress_file(archive, &unpack)
+                .map_err(|e| format!("couldn't unpack SKSE archive: {e}"))?;
+        } else if lower.ends_with(".zip") {
+            let f = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+            let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+            extract_all(&mut z, &unpack)?;
+        } else {
+            return Err("SKSE archive must be a .7z or .zip file.".into());
+        }
+
+        let loader_name = target.game.loader_exe();
+        let skse_root = find_file_parent(&unpack, loader_name, 4)
+            .ok_or_else(|| format!("archive doesn't contain {loader_name}"))?;
+
+        // Copy top-level loader executables and DLLs into the game directory.
+        let entries = std::fs::read_dir(&skse_root).map_err(|e| e.to_string())?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = entry.file_name();
+                let lower = name.to_string_lossy().to_lowercase();
+                if lower.ends_with(".exe") || lower.ends_with(".dll") {
+                    std::fs::copy(&path, target.dir.join(name))
+                        .map_err(|e| format!("couldn't copy SKSE file: {e}"))?;
+                }
+            }
+        }
+        // Copy Data/ (Scripts/*.pex, etc.) into game/Data/.
+        if let Some(data_src) = find_dir_ci(&skse_root, "Data") {
+            copy_dir(&data_src, &target.data_dir())
+                .map_err(|e| format!("couldn't copy SKSE Data scripts: {e}"))?;
+        }
+        let file_name = archive
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let tag = parse_skse_tag(&file_name);
+        if tag.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let _ = std::fs::write(target.dir.join(".sgl-skse-version"), &tag);
+        }
+        Ok(target
+            .loader_version()
+            .unwrap_or_else(|| "installed".to_string()))
+    })();
+
+    let _ = std::fs::remove_dir_all(&unpack);
+    res
+}
+
+fn download_to_file(
+    url: &str,
+    expected_size: u64,
+    dest: &Path,
+    progress: impl Fn(u64, u64),
+) -> Result<(), String> {
+    let resp = net::download_agent()
+        .get(url)
+        .call()
+        .map_err(|e| format!("download failed: {e}"))?;
+    let total = resp.body().content_length().unwrap_or(expected_size);
+    let mut reader = resp.into_body().into_reader();
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("download failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("disk write failed: {e}"))?;
+        done += n as u64;
+        progress(done, total);
+    }
+    Ok(())
 }
 
 /// Installs from SMAPI's installer zip (split out so tests can run it without a download).
@@ -272,7 +792,7 @@ fn install_from_zip(installer: impl Read + Seek, target: &ModTarget) -> Result<(
 
     let dir = &target.dir;
     // Replace SMAPI's own top-level files and folders (not Mods: that's the user's).
-    let mut tops = std::collections::BTreeSet::new();
+    let mut tops = BTreeSet::new();
     for i in 0..inner.len() {
         let entry = inner.by_index(i).map_err(|e| e.to_string())?;
         if let Some(path) = entry.enclosed_name()
@@ -294,7 +814,7 @@ fn install_from_zip(installer: impl Read + Seek, target: &ModTarget) -> Result<(
     // Bundled mods (ConsoleCommands, SaveBackup) replace older copies of themselves.
     let mods = dir.join("Mods");
     std::fs::create_dir_all(&mods).map_err(|e| format!("can't create the Mods folder: {e}"))?;
-    let bundled: std::collections::BTreeSet<PathBuf> = (0..inner.len())
+    let bundled: BTreeSet<PathBuf> = (0..inner.len())
         .filter_map(|i| {
             let e = inner.by_index(i).ok()?;
             let p = e.enclosed_name()?;
@@ -365,9 +885,9 @@ fn extract_all(zip: &mut zip::ZipArchive<impl Read + Seek>, dest: &Path) -> Resu
     Ok(())
 }
 
-// ---------- mods ----------
+// ---------- unified mod listing / toggling / adding ----------
 
-/// An installed mod.
+/// An installed mod (for either Stardew Valley or Skyrim).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModInfo {
     pub folder: PathBuf,
@@ -376,9 +896,57 @@ pub struct ModInfo {
     pub author: String,
     pub unique_id: String,
     pub enabled: bool,
+    /// Relative plugin names (e.g. `MyMod.esp`) provided by a Skyrim mod.
+    pub plugins: Vec<String>,
+    /// Number of files in the mod (Skyrim).
+    pub file_count: usize,
 }
 
-/// Every mod under `mods_dir`, by name. Mods can sit in group folders
+/// Lists installed mods for `target`.
+pub fn list_for_target(target: &ModTarget) -> Vec<ModInfo> {
+    if target.game.is_skyrim() {
+        list_skyrim(&target.mods_dir())
+    } else {
+        list(&target.mods_dir())
+    }
+}
+
+/// Turns a mod on or off for `target`.
+pub fn set_enabled_for_target(target: &ModTarget, m: &ModInfo, on: bool) -> Result<(), String> {
+    if target.game.is_skyrim() {
+        set_skyrim_enabled(target, m, on)
+    } else {
+        set_enabled(m, on).map(|_| ())
+    }
+}
+
+/// Removes a mod cleanly (disables/undeploys first for Skyrim).
+pub fn remove_for_target(target: &ModTarget, m: &ModInfo) -> Result<(), String> {
+    if target.game.is_skyrim() {
+        if m.enabled {
+            set_skyrim_enabled(target, m, false)?;
+        }
+        std::fs::remove_dir_all(&m.folder)
+            .map_err(|e| format!("couldn't remove {}: {e}", m.name))?;
+        Ok(())
+    } else {
+        std::fs::remove_dir_all(&m.folder)
+            .map_err(|e| format!("couldn't remove {}: {e}", m.name))
+    }
+}
+
+/// Adds mods from a `.zip`, `.7z`, or folder for `target`.
+pub fn add_for_target(source: &Path, target: &ModTarget) -> Result<Vec<String>, String> {
+    if target.game.is_skyrim() {
+        add_skyrim(source, target)
+    } else {
+        add(source, &target.mods_dir())
+    }
+}
+
+// ---------- Stardew Valley mods ----------
+
+/// Every Stardew mod under `mods_dir`, by name. Mods can sit in group folders
 /// (Mods/Stardew Valley Expanded/[CP] Stardew Valley Expanded).
 pub fn list(mods_dir: &Path) -> Vec<ModInfo> {
     let mut found = Vec::new();
@@ -411,6 +979,8 @@ pub fn list(mods_dir: &Path) -> Vec<ModInfo> {
             unique_id: get("UniqueID"),
             enabled,
             folder: dir,
+            plugins: Vec::new(),
+            file_count: 0,
         });
     }
     found.sort_by_key(|m| m.name.to_lowercase());
@@ -445,8 +1015,6 @@ fn mod_folders(dir: &Path, depth: usize) -> Vec<PathBuf> {
         .flat_map(|s| mod_folders(&s, depth - 1))
         .collect()
 }
-
-const UNPACK: &str = ".sgl-unpack";
 
 /// Reads a manifest.json the way SMAPI does: comments and trailing commas allowed,
 /// and a byte-order mark at the start is fine.
@@ -535,7 +1103,7 @@ fn next_significant(mut chars: std::iter::Peekable<std::str::Chars>) -> Option<c
     None
 }
 
-/// Turns a mod on or off (SMAPI ignores folders starting with a dot).
+/// Turns a Stardew mod on or off (SMAPI ignores folders starting with a dot).
 pub fn set_enabled(m: &ModInfo, on: bool) -> Result<PathBuf, String> {
     let name = m
         .folder
@@ -561,7 +1129,7 @@ pub fn set_enabled(m: &ModInfo, on: bool) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-/// Adds mods from a .zip, a folder (holding one mod or several), or a manifest.json.
+/// Adds Stardew mods from a .zip, a folder (holding one mod or several), or a manifest.json.
 /// A mod already there (same folder name or same UniqueID) is replaced, which is how
 /// updating works. Returns the names of the mods added.
 pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
@@ -609,17 +1177,7 @@ pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
         .to_string();
     let root = unpack.join(clean_folder_name(&stem));
     let result = (|| {
-        if seven_zip {
-            // sevenz-rust2 refuses entries that would land outside `root`.
-            sevenz_rust2::decompress_file(source, &root)
-                .map_err(|e| format!("couldn't unpack {file_name}: {e}"))?;
-        } else {
-            let file =
-                std::fs::File::open(source).map_err(|e| format!("can't open {file_name}: {e}"))?;
-            let mut zip = zip::ZipArchive::new(file)
-                .map_err(|e| format!("{file_name} isn't a valid zip: {e}"))?;
-            extract_all(&mut zip, &root)?;
-        }
+        unpack_archive(source, &root, seven_zip, &file_name)?;
         let found = mod_folders(&root, 5);
         if found.is_empty() {
             return Err(no_mod_in(&file_name));
@@ -630,11 +1188,29 @@ pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
     result
 }
 
+fn unpack_archive(
+    source: &Path,
+    dest: &Path,
+    seven_zip: bool,
+    file_name: &str,
+) -> Result<(), String> {
+    if seven_zip {
+        sevenz_rust2::decompress_file(source, dest)
+            .map_err(|e| format!("couldn't unpack {file_name}: {e}"))?;
+    } else {
+        let file = std::fs::File::open(source).map_err(|e| format!("can't open {file_name}: {e}"))?;
+        let mut zip = zip::ZipArchive::new(file)
+            .map_err(|e| format!("{file_name} isn't a valid zip: {e}"))?;
+        extract_all(&mut zip, dest)?;
+    }
+    Ok(())
+}
+
 fn no_mod_in(name: &str) -> String {
     format!("No mod found in {name}: there's no manifest.json inside. Is it a SMAPI mod?")
 }
 
-/// Puts one mod folder into Mods, replacing an older copy. `move_it` for our own
+/// Puts one Stardew mod folder into Mods, replacing an older copy. `move_it` for our own
 /// unpacked copies; folders the user dropped are copied and left alone.
 fn place(dir: &Path, mods_dir: &Path, move_it: bool) -> Result<String, String> {
     let info = read_manifest(&dir.join("manifest.json"));
@@ -676,6 +1252,646 @@ fn place(dir: &Path, mods_dir: &Path, move_it: bool) -> Result<String, String> {
         copy_dir(dir, &dest).map_err(|e| format!("can't copy {folder}: {e}"))?;
     }
     Ok(name.unwrap_or(folder))
+}
+
+// ---------- Skyrim staged mods & plugins.txt ----------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SkyrimModMeta {
+    name: String,
+    version: String,
+    enabled: bool,
+    #[serde(default)]
+    plugins: Vec<String>,
+    #[serde(default)]
+    deployed: Vec<String>,
+}
+
+/// Lists staged Skyrim mods under `.sgl-skyrim-mods/`.
+pub fn list_skyrim(stage_root: &Path) -> Vec<ModInfo> {
+    let Ok(entries) = std::fs::read_dir(stage_root) else {
+        return Vec::new();
+    };
+    let mut mods = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with(UNPACK) {
+            continue;
+        }
+        let meta_path = dir.join(SKYRIM_META_FILE);
+        let Ok(text) = std::fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<SkyrimModMeta>(&text) else {
+            continue;
+        };
+        let files_dir = dir.join("files");
+        let file_count = count_files(&files_dir);
+        mods.push(ModInfo {
+            folder: dir,
+            name: meta.name,
+            version: meta.version,
+            author: String::new(),
+            unique_id: fname,
+            enabled: meta.enabled,
+            plugins: meta.plugins,
+            file_count,
+        });
+    }
+    mods.sort_by_key(|m| m.name.to_lowercase());
+    mods
+}
+
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total += count_files(&p);
+        } else if p.is_file() {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// Stages and deploys a Skyrim mod from a `.zip`, `.7z`, or folder.
+pub fn add_skyrim(source: &Path, target: &ModTarget) -> Result<Vec<String>, String> {
+    let stage_root = target.mods_dir();
+    std::fs::create_dir_all(&stage_root)
+        .map_err(|e| format!("can't create Skyrim mod staging folder: {e}"))?;
+
+    let lower = source.to_string_lossy().to_lowercase();
+    let file_name = source
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
+    if source.is_dir() {
+        if source.starts_with(&stage_root) {
+            return Err(format!("{file_name} is already staged."));
+        }
+        if source.join(target.game.loader_exe()).is_file() {
+            return Err(format!(
+                "{file_name} looks like an unpacked SKSE folder; drop its .7z/.zip archive to install {}.",
+                target.game.loader()
+            ));
+        }
+        let payload = find_skyrim_payload_root(source)
+            .ok_or_else(|| no_skyrim_mod_in(&file_name))?;
+        let display_name = clean_skyrim_mod_name(&file_name);
+        let added = place_skyrim_mod(&payload, &display_name, target)?;
+        return Ok(vec![added]);
+    }
+
+    let seven_zip = lower.ends_with(".7z");
+    if lower.ends_with(".rar") {
+        return Err(format!(
+            "{file_name}: .rar files aren't supported yet. Extract it, then drop the folder here."
+        ));
+    }
+    if !lower.ends_with(".zip") && !seven_zip {
+        return Err(format!(
+            "{file_name} isn't a mod (drop a .zip or .7z file, or a mod's folder)."
+        ));
+    }
+
+    let unpack = stage_root.join(format!("{UNPACK}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&unpack);
+    let stem = source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
+    let result = (|| {
+        unpack_archive(source, &unpack, seven_zip, &file_name)?;
+        // If the user dropped an SKSE archive directly into the dropzone, install SKSE!
+        if find_file_parent(&unpack, target.game.loader_exe(), 4).is_some() {
+            let ver = install_skse_from_archive(source, target)?;
+            return Ok(vec![format!("{} ({ver})", target.game.loader())]);
+        }
+        let payload = find_skyrim_payload_root(&unpack)
+            .ok_or_else(|| no_skyrim_mod_in(&file_name))?;
+        let display_name = clean_skyrim_mod_name(&stem);
+        let added = place_skyrim_mod(&payload, &display_name, target)?;
+        Ok(vec![added])
+    })();
+    let _ = std::fs::remove_dir_all(&unpack);
+    result
+}
+
+fn no_skyrim_mod_in(name: &str) -> String {
+    format!(
+        "No Skyrim mod files found in {name} (expected a Data/ folder, .esp/.esm/.esl/.bsa files, or Meshes/Textures/Scripts/SKSE)."
+    )
+}
+
+fn place_skyrim_mod(
+    payload_root: &Path,
+    display_name: &str,
+    target: &ModTarget,
+) -> Result<String, String> {
+    let stage_root = target.mods_dir();
+    let folder_name = clean_folder_name(display_name);
+    let mod_dir = stage_root.join(&folder_name);
+
+    // Preserve previous enabled/disabled state if updating an existing mod.
+    let existing = list_skyrim(&stage_root)
+        .into_iter()
+        .find(|m| m.unique_id.eq_ignore_ascii_case(&folder_name) || m.name == display_name);
+    let was_off = existing.as_ref().is_some_and(|m| !m.enabled);
+    if let Some(old) = existing {
+        if old.enabled {
+            set_skyrim_enabled(target, &old, false)?;
+        }
+        std::fs::remove_dir_all(&old.folder)
+            .map_err(|e| format!("can't replace {}: {e}", old.name))?;
+    }
+
+    let files_dir = mod_dir.join("files");
+    copy_dir(payload_root, &files_dir).map_err(|e| format!("can't stage {display_name}: {e}"))?;
+
+    let plugins = find_root_plugins(&files_dir);
+    let meta = SkyrimModMeta {
+        name: display_name.to_string(),
+        version: String::new(),
+        enabled: false,
+        plugins: plugins.clone(),
+        deployed: Vec::new(),
+    };
+    write_skyrim_meta(&mod_dir, &meta)?;
+
+    if !was_off {
+        let info = ModInfo {
+            folder: mod_dir.clone(),
+            name: meta.name.clone(),
+            version: meta.version.clone(),
+            author: String::new(),
+            unique_id: folder_name,
+            enabled: false,
+            plugins,
+            file_count: count_files(&files_dir),
+        };
+        set_skyrim_enabled(target, &info, true)?;
+    }
+
+    Ok(display_name.to_string())
+}
+
+/// Activates or deactivates a staged Skyrim mod by deploying/removing its files in `Data/`
+/// and updating `plugins.txt`.
+pub fn set_skyrim_enabled(target: &ModTarget, m: &ModInfo, on: bool) -> Result<(), String> {
+    let meta_path = m.folder.join(SKYRIM_META_FILE);
+    let text = std::fs::read_to_string(&meta_path)
+        .map_err(|e| format!("couldn't read mod state for {}: {e}", m.name))?;
+    let mut meta: SkyrimModMeta = serde_json::from_str(&text)
+        .map_err(|e| format!("corrupt mod metadata for {}: {e}", m.name))?;
+
+    if meta.enabled == on {
+        return Ok(());
+    }
+
+    let data_dir = target.data_dir();
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("can't access Data/: {e}"))?;
+    let files_dir = m.folder.join("files");
+    let backup_dir = m.folder.join("backup");
+
+    if on {
+        let mut rels = Vec::new();
+        collect_relative_files(&files_dir, &files_dir, &mut rels)?;
+        let mut deployed = Vec::with_capacity(rels.len());
+        for rel in rels {
+            let src = files_dir.join(&rel);
+            let dst = join_ci_path(&data_dir, &rel);
+            let actual_rel = dst.strip_prefix(&data_dir).unwrap_or(&rel).to_path_buf();
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            if dst.is_file() {
+                let bak = backup_dir.join(&actual_rel);
+                if let Some(parent) = bak.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let _ = std::fs::copy(&dst, &bak);
+            }
+            std::fs::copy(&src, &dst)
+                .map_err(|e| format!("couldn't deploy {}: {e}", rel.display()))?;
+            deployed.push(actual_rel.to_string_lossy().to_string());
+        }
+        meta.deployed = deployed;
+        meta.enabled = true;
+        write_skyrim_meta(&m.folder, &meta)?;
+        for plugin in &meta.plugins {
+            let _ = set_skyrim_plugin_enabled(target, plugin, true);
+        }
+    } else {
+        for rel_str in &meta.deployed {
+            let rel = Path::new(rel_str);
+            let dst = data_dir.join(rel);
+            if dst.is_file() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            let bak = backup_dir.join(rel);
+            if bak.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::rename(&bak, &dst);
+            }
+            prune_empty_parents(&dst, &data_dir);
+        }
+        let _ = std::fs::remove_dir_all(&backup_dir);
+        meta.deployed.clear();
+        meta.enabled = false;
+        write_skyrim_meta(&m.folder, &meta)?;
+
+        // Disable plugins unless another still-enabled mod owns the same plugin filename.
+        let still_provided: HashSet<String> = list_skyrim(&target.mods_dir())
+            .into_iter()
+            .filter(|other| other.enabled && other.folder != m.folder)
+            .flat_map(|other| other.plugins)
+            .map(|p| p.to_lowercase())
+            .collect();
+        for plugin in &meta.plugins {
+            if !still_provided.contains(&plugin.to_lowercase()) {
+                let _ = set_skyrim_plugin_enabled(target, plugin, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_skyrim_meta(mod_dir: &Path, meta: &SkyrimModMeta) -> Result<(), String> {
+    std::fs::create_dir_all(mod_dir).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
+    std::fs::write(mod_dir.join(SKYRIM_META_FILE), json).map_err(|e| e.to_string())
+}
+
+fn collect_relative_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(cur).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_relative_files(root, &p, out)?;
+        } else if p.is_file()
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// Joins `rel` onto `base`, matching existing case-insensitive directory/file names on Linux
+/// so `textures/...` merges into `Data/Textures/...` cleanly without duplicate folders.
+fn join_ci_path(base: &Path, rel: &Path) -> PathBuf {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let wanted = comp.as_os_str().to_string_lossy();
+        let matched = std::fs::read_dir(&cur)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted))
+            .map(|e| e.file_name());
+        if let Some(existing) = matched {
+            cur.push(existing);
+        } else {
+            cur.push(comp);
+        }
+    }
+    cur
+}
+
+fn prune_empty_parents(file: &Path, stop_at: &Path) {
+    let mut cur = file.parent();
+    while let Some(dir) = cur {
+        if dir == stop_at || !dir.starts_with(stop_at) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// Finds the `Data/`-equivalent root inside an unpacked Skyrim mod folder.
+fn find_skyrim_payload_root(root: &Path) -> Option<PathBuf> {
+    // 1. Direct `Data/` folder inside root.
+    if let Some(data) = find_dir_ci(root, "Data")
+        && looks_like_skyrim_data(&data)
+    {
+        return Some(data);
+    }
+    // 2. Files directly at root (e.g. `MyMod.esp` + `Textures/`).
+    if looks_like_skyrim_data(root) {
+        return Some(root.to_path_buf());
+    }
+    // 3. Single wrapper subfolder (e.g. `SkyUI_5_2_SE/SkyUI_SE.esp` or `ModName/Data/...`).
+    let dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    if dirs.len() == 1 {
+        return find_skyrim_payload_root(&dirs[0]);
+    }
+    // 4. Common simple FOMOD / multi-root fallback: look for a `00 Core` / `Core` / `Data` folder.
+    for d in &dirs {
+        let name = d.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        if (name == "data" || name.starts_with("00")) && looks_like_skyrim_data(d) {
+            return Some(d.clone());
+        }
+    }
+    None
+}
+
+fn looks_like_skyrim_data(dir: &Path) -> bool {
+    const DATA_DIRS: &[&str] = &[
+        "meshes",
+        "textures",
+        "scripts",
+        "interface",
+        "sound",
+        "music",
+        "skse",
+        "seq",
+        "strings",
+        "shadersfx",
+        "grass",
+        "lodsettings",
+        "video",
+        "source",
+        "calientetools",
+        "nemesis_engine",
+        "distantlod",
+    ];
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if p.is_dir() && DATA_DIRS.contains(&name.as_str()) {
+            return true;
+        }
+        if p.is_file()
+            && (name.ends_with(".esp")
+                || name.ends_with(".esm")
+                || name.ends_with(".esl")
+                || name.ends_with(".bsa")
+                || name.ends_with(".ba2"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_root_plugins(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            is_plugin_file(&name).then_some(name)
+        })
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out
+}
+
+fn is_plugin_file(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.ends_with(".esp") || l.ends_with(".esm") || l.ends_with(".esl")
+}
+
+fn clean_skyrim_mod_name(raw: &str) -> String {
+    // Strip Nexus archive suffix like "-12604-5-2SE-154..." when clearly numeric Nexus IDs.
+    let parts: Vec<&str> = raw.split('-').collect();
+    if parts.len() >= 4
+        && parts.last().is_some_and(|p| p.len() >= 8 && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        if let Some(pos) = parts.iter().position(|p| p.len() >= 3 && p.chars().all(|c| c.is_ascii_digit()))
+            && pos >= 1
+        {
+            return parts[..pos].join(" ").trim().to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+// ---------- Skyrim plugins.txt & load order ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkyrimPlugin {
+    pub name: String,
+    pub enabled: bool,
+    pub is_base: bool,
+}
+
+const BASE_SKYRIM_PLUGINS: &[&str] = &[
+    "skyrim.esm",
+    "update.esm",
+    "dawnguard.esm",
+    "hearthfires.esm",
+    "dragonborn.esm",
+    "skyrimvr.esm",
+];
+
+fn is_base_plugin(name: &str) -> bool {
+    BASE_SKYRIM_PLUGINS.contains(&name.to_lowercase().as_str())
+}
+
+/// Lists `.esp`/`.esm`/`.esl` plugins in `Data/`, merged with `plugins.txt` enablement & order.
+pub fn list_skyrim_plugins(target: &ModTarget) -> Vec<SkyrimPlugin> {
+    if !target.game.is_skyrim() {
+        return Vec::new();
+    }
+    let disk_plugins = find_root_plugins(&target.data_dir());
+    let disk_by_lower: HashMap<String, String> = disk_plugins
+        .iter()
+        .map(|n| (n.to_lowercase(), n.clone()))
+        .collect();
+
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(txt_path) = target.plugins_txt_path()
+        && let Ok(text) = std::fs::read_to_string(&txt_path)
+    {
+        let uses_star = target.game.uses_star_plugins_txt();
+        for line in text.lines() {
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (enabled, raw_name) = if uses_star {
+                if let Some(rest) = trimmed.strip_prefix('*') {
+                    (true, rest.trim())
+                } else {
+                    (false, trimmed)
+                }
+            } else {
+                (true, trimmed)
+            };
+            let lower = raw_name.to_lowercase();
+            if let Some(real_name) = disk_by_lower.get(&lower)
+                && seen.insert(lower)
+            {
+                let base = is_base_plugin(real_name);
+                ordered.push(SkyrimPlugin {
+                    name: real_name.clone(),
+                    enabled: base || enabled,
+                    is_base: base,
+                });
+            }
+        }
+    }
+
+    // Ensure base game ESMs appear first if not already in plugins.txt.
+    let mut missing_base = Vec::new();
+    let mut missing_other = Vec::new();
+    for name in disk_plugins {
+        let lower = name.to_lowercase();
+        if seen.contains(&lower) {
+            continue;
+        }
+        if is_base_plugin(&name) {
+            missing_base.push(SkyrimPlugin {
+                name,
+                enabled: true,
+                is_base: true,
+            });
+        } else {
+            missing_other.push(SkyrimPlugin {
+                name,
+                enabled: false,
+                is_base: false,
+            });
+        }
+    }
+    let mut result = missing_base;
+    result.extend(ordered);
+    result.extend(missing_other);
+    result
+}
+
+pub fn set_skyrim_plugin_enabled(
+    target: &ModTarget,
+    plugin_name: &str,
+    on: bool,
+) -> Result<(), String> {
+    if is_base_plugin(plugin_name) {
+        return Ok(());
+    }
+    let mut plugins = list_skyrim_plugins(target);
+    let mut changed = false;
+    for p in &mut plugins {
+        if p.name.eq_ignore_ascii_case(plugin_name) {
+            p.enabled = on;
+            changed = true;
+        }
+    }
+    if changed {
+        save_skyrim_plugins(target, &plugins)?;
+    }
+    Ok(())
+}
+
+/// Moves a non-base plugin up (`delta = -1`) or down (`delta = 1`) in load order.
+pub fn move_skyrim_plugin(target: &ModTarget, plugin_name: &str, delta: isize) -> Result<(), String> {
+    let mut plugins = list_skyrim_plugins(target);
+    let Some(idx) = plugins
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(plugin_name))
+    else {
+        return Ok(());
+    };
+    if plugins[idx].is_base {
+        return Ok(());
+    }
+    let target_idx = (idx as isize + delta).clamp(0, plugins.len().saturating_sub(1) as isize) as usize;
+    if target_idx != idx && !plugins[target_idx].is_base {
+        plugins.swap(idx, target_idx);
+        save_skyrim_plugins(target, &plugins)?;
+    }
+    Ok(())
+}
+
+fn save_skyrim_plugins(target: &ModTarget, plugins: &[SkyrimPlugin]) -> Result<(), String> {
+    let Some(path) = target.plugins_txt_path() else {
+        return Err("No Wine/Proton prefix found for this Skyrim install yet (start the game once first).".into());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("can't create plugins.txt folder: {e}"))?;
+    }
+    let uses_star = target.game.uses_star_plugins_txt();
+    let mut out = String::from("# This file is managed by SimpleGamesLinux.\r\n");
+    for p in plugins {
+        if p.is_base {
+            continue;
+        }
+        if uses_star {
+            if p.enabled {
+                out.push('*');
+            }
+            out.push_str(&p.name);
+            out.push_str("\r\n");
+        } else if p.enabled {
+            out.push_str(&p.name);
+            out.push_str("\r\n");
+        }
+    }
+    std::fs::write(&path, out).map_err(|e| format!("couldn't write plugins.txt: {e}"))
+}
+
+// ---------- shared filesystem helpers ----------
+
+fn find_file_parent(dir: &Path, filename: &str, depth: usize) -> Option<PathBuf> {
+    if dir.join(filename).is_file() {
+        return Some(dir.to_path_buf());
+    }
+    if depth == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && let Some(found) = find_file_parent(&p, filename, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_dir_ci(parent: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        })
 }
 
 /// Nexus zips are often named "Content Patcher 2.4.0-1915-2-4-0-1733600000";
@@ -819,6 +2035,195 @@ mod tests {
         );
         assert!(detect(&other, &[]).is_none());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn recognizes_skyrim_editions_only_when_installed() {
+        let d = tmp("skyrim-detect");
+        let se = d.join("SkyrimSE");
+        std::fs::create_dir_all(se.join("Data")).unwrap();
+        std::fs::write(se.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(se.join("Data/Skyrim.esm"), b"esm").unwrap();
+        let pfx = d.join("pfx");
+        std::fs::create_dir_all(pfx.join("drive_c/users/steamuser/AppData/Local")).unwrap();
+
+        let g = Game::new(
+            "se".into(),
+            "Skyrim Special Edition".into(),
+            GameKind::Windows {
+                exe: se.join("SkyrimSELauncher.exe"),
+                prefix: pfx.clone(),
+            },
+            Source::Manual,
+        );
+        let t = detect(&g, &[]).unwrap();
+        assert_eq!(t.game, Moddable::SkyrimSE);
+        assert_eq!(t.dir, se);
+        assert_eq!(
+            t.plugins_txt_path(),
+            Some(pfx.join("drive_c/users/steamuser/AppData/Local/Skyrim Special Edition/plugins.txt"))
+        );
+
+        // Missing Skyrim.esm means not detected as installed Skyrim.
+        let missing = d.join("SkyrimLE");
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::write(missing.join("TESV.exe"), b"exe").unwrap();
+        let g_missing = Game::new(
+            "le".into(),
+            "Skyrim".into(),
+            GameKind::Windows {
+                exe: missing.join("TESV.exe"),
+                prefix: pfx,
+            },
+            Source::Manual,
+        );
+        assert!(detect(&g_missing, &[]).is_none());
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn skyrim_mods_stage_deploy_toggle_and_plugins_txt() {
+        let d = tmp("skyrim-mods");
+        let game_dir = d.join("SkyrimSE");
+        std::fs::create_dir_all(game_dir.join("Data/Textures")).unwrap();
+        std::fs::write(game_dir.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(game_dir.join("Data/Skyrim.esm"), b"esm").unwrap();
+        std::fs::write(game_dir.join("Data/Textures/existing.dds"), b"old").unwrap();
+
+        let pfx = d.join("pfx");
+        std::fs::create_dir_all(pfx.join("drive_c/users/steamuser/AppData/Local/Skyrim Special Edition")).unwrap();
+
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: game_dir.clone(),
+            platform: Platform::Windows,
+            via_steam: false,
+            prefix: Some(pfx),
+        };
+
+        // Mod zip with Data/ folder inside and an overlapping texture.
+        let z = d.join("CoolMod-1234-1-0-1700000000.zip");
+        std::fs::write(
+            &z,
+            zip_of(&[
+                ("Data/CoolMod.esp", b"esp"),
+                ("Data/textures/existing.dds", b"new"),
+                ("Data/Meshes/sword.nif", b"nif"),
+            ]),
+        )
+        .unwrap();
+
+        let added = add_for_target(&z, &target).unwrap();
+        assert_eq!(added, ["CoolMod"]);
+        assert!(game_dir.join("Data/CoolMod.esp").is_file());
+        assert!(game_dir.join("Data/Meshes/sword.nif").is_file());
+        assert_eq!(
+            std::fs::read(game_dir.join("Data/Textures/existing.dds")).unwrap(),
+            b"new"
+        );
+
+        let plugins = list_skyrim_plugins(&target);
+        assert!(plugins.iter().any(|p| p.name == "Skyrim.esm" && p.is_base && p.enabled));
+        assert!(plugins.iter().any(|p| p.name == "CoolMod.esp" && p.enabled));
+
+        // Disabling restores existing.dds and removes CoolMod.esp from Data/ and plugins.txt.
+        let listed = list_for_target(&target);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].enabled);
+        set_enabled_for_target(&target, &listed[0], false).unwrap();
+        assert!(!game_dir.join("Data/CoolMod.esp").exists());
+        assert!(!game_dir.join("Data/Meshes/sword.nif").exists());
+        assert_eq!(
+            std::fs::read(game_dir.join("Data/Textures/existing.dds")).unwrap(),
+            b"old"
+        );
+        let plugins_after = list_skyrim_plugins(&target);
+        assert!(!plugins_after.iter().any(|p| p.name == "CoolMod.esp"));
+
+        // Re-enabling deploys again and activates plugin.
+        let listed = list_for_target(&target);
+        assert!(!listed[0].enabled);
+        set_enabled_for_target(&target, &listed[0], true).unwrap();
+        assert!(game_dir.join("Data/CoolMod.esp").is_file());
+        assert!(
+            list_skyrim_plugins(&target)
+                .iter()
+                .any(|p| p.name == "CoolMod.esp" && p.enabled)
+        );
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn installs_skse_from_archive() {
+        let d = tmp("skse-archive");
+        let game_dir = d.join("SkyrimSE");
+        std::fs::create_dir_all(game_dir.join("Data")).unwrap();
+        std::fs::write(game_dir.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(game_dir.join("Data/Skyrim.esm"), b"esm").unwrap();
+
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: game_dir.clone(),
+            platform: Platform::Windows,
+            via_steam: false,
+            prefix: None,
+        };
+
+        let skse_zip = d.join("skse64_2_02_06.zip");
+        std::fs::write(
+            &skse_zip,
+            zip_of(&[
+                ("skse64_2_02_06/skse64_loader.exe", b"loader"),
+                ("skse64_2_02_06/skse64_1_6_1170.dll", b"dll"),
+                ("skse64_2_02_06/Data/Scripts/Actor.pex", b"pex"),
+            ]),
+        )
+        .unwrap();
+
+        install_skse_from_archive(&skse_zip, &target).unwrap();
+        assert!(game_dir.join("skse64_loader.exe").is_file());
+        assert!(game_dir.join("skse64_1_6_1170.dll").is_file());
+        assert!(game_dir.join("Data/Scripts/Actor.pex").is_file());
+        assert_eq!(target.modded_exe(), Some(game_dir.join("skse64_loader.exe")));
+
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn picks_skse_link_from_html() {
+        let html = r#"
+            <a href="beta/skse64_2_02_06.7z">Current AE 1.6.1170</a>
+            <a href="beta/skse64_2_02_06_gog.7z">Current GOG 1.6.1179</a>
+            <a href="beta/skse64_2_00_20.7z">SE 1.5.97</a>
+            <a href="beta/sksevr_2_00_12.7z">VR</a>
+            <a href="beta/skse_1_07_03.7z">LE</a>
+        "#;
+        assert_eq!(
+            pick_skse_from_html(html, Moddable::SkyrimSE, Some("1.6.1170.0"), false)
+                .unwrap()
+                .url,
+            "https://skse.silverlock.org/beta/skse64_2_02_06.7z"
+        );
+        assert_eq!(
+            pick_skse_from_html(html, Moddable::SkyrimSE, Some("1.6.1179.0"), true)
+                .unwrap()
+                .url,
+            "https://skse.silverlock.org/beta/skse64_2_02_06_gog.7z"
+        );
+        assert_eq!(
+            pick_skse_from_html(html, Moddable::SkyrimSE, Some("1.5.97.0"), false)
+                .unwrap()
+                .url,
+            "https://skse.silverlock.org/beta/skse64_2_00_20.7z"
+        );
+        assert_eq!(
+            pick_skse_from_html(html, Moddable::SkyrimLE, None, false)
+                .unwrap()
+                .url,
+            "https://skse.silverlock.org/beta/skse_1_07_03.7z"
+        );
     }
 
     #[test]
@@ -1012,6 +2417,7 @@ mod tests {
             dir: game.clone(),
             platform: Platform::Linux,
             via_steam: true,
+            prefix: None,
         };
         install_from_zip(std::io::Cursor::new(installer.clone()), &target).unwrap();
         assert_eq!(
@@ -1050,6 +2456,7 @@ mod tests {
             dir: wgame.clone(),
             platform: Platform::Windows,
             via_steam: true,
+            prefix: None,
         };
         install_from_zip(std::io::Cursor::new(installer), &wt).unwrap();
         assert_eq!(wt.modded_exe(), Some(wgame.join("StardewModdingAPI.exe")));
