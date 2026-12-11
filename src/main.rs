@@ -7,6 +7,7 @@ mod launch;
 mod model;
 mod mods;
 mod net;
+mod nexus;
 mod paths;
 mod procs;
 mod proton;
@@ -18,20 +19,32 @@ mod theme;
 mod wldnd;
 
 use eframe::egui;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 
 fn main() -> eframe::Result<()> {
+    let mut initial_nxm = None;
     if let Some(arg) = std::env::args().nth(1) {
-        match arg.as_str() {
-            "--version" | "-V" => {
-                println!("simplegameslinux {}", env!("CARGO_PKG_VERSION"));
+        if arg.starts_with("nxm://") {
+            let sock = paths::Paths::new().data.join("nxm.sock");
+            if let Ok(mut stream) = UnixStream::connect(&sock) {
+                let _ = writeln!(stream, "{arg}");
                 return Ok(());
             }
-            _ => {
-                println!(
-                    "SimpleGamesLinux {}\nA launcher for Windows and Linux games.\n\nRun it with no arguments to open the window.\n  --version   print the version",
-                    env!("CARGO_PKG_VERSION")
-                );
-                return Ok(());
+            initial_nxm = Some(arg);
+        } else {
+            match arg.as_str() {
+                "--version" | "-V" => {
+                    println!("simplegameslinux {}", env!("CARGO_PKG_VERSION"));
+                    return Ok(());
+                }
+                _ => {
+                    println!(
+                        "SimpleGamesLinux {}\nA launcher for Windows and Linux games.\n\nRun it with no arguments to open the window.\n  --version   print the version\n  nxm://...   handle a Nexus Mods download link",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    return Ok(());
+                }
             }
         }
     }
@@ -54,6 +67,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "SimpleGamesLinux",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, initial_nxm)))),
     )
 }

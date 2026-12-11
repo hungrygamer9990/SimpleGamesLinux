@@ -9,7 +9,7 @@
 Windows `.exe` games through Proton, native Linux games and your Steam library.<br>
 Found automatically, with cover art, launched with one click.
 
-**New in v1.2:** [Stardew Valley mods](#-mods-for-stardew-valley) with one-click SMAPI, a [Stop button](#%EF%B8%8F-stop-a-game) for stuck games, and setups you start yourself no longer get interrupted.
+**New in v1.4:** COSMIC-inspired redesign with custom window controls, Skyrim (SE/AE, Legendary, VR) & `.rar` mod support, and native Nexus Mods Collections (free IDM-style browser handoff queue + optional Nexus Premium API auto-downloads, no Vortex needed).
 
 [![Release](https://img.shields.io/github/v/release/hungrygamer9990/SimpleGamesLinux?label=release&color=66c0f4)](https://github.com/hungrygamer9990/SimpleGamesLinux/releases/latest)
 [![Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](#install)

@@ -39,6 +39,9 @@ refresh_menus() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$DATA_HOME/applications" 2>/dev/null || true
     fi
+    if command -v xdg-mime >/dev/null 2>&1; then
+        xdg-mime default "$APP.desktop" x-scheme-handler/nxm 2>/dev/null || true
+    fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -f -q -t "$DATA_HOME/icons/hicolor" 2>/dev/null || true
     fi
@@ -191,11 +194,12 @@ Type=Application
 Name=SimpleGamesLinux
 GenericName=Game Launcher
 Comment=Play your Windows and Linux games from one place
-Exec=$BIN_DIR/$APP
+Exec=$BIN_DIR/$APP %u
 Icon=$ICON_PNG
 Terminal=false
 Categories=Game;
 Keywords=games;launcher;wine;proton;steam;exe;
+MimeType=x-scheme-handler/nxm;
 StartupWMClass=$APP
 EOF
 refresh_menus

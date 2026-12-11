@@ -668,11 +668,35 @@ pub fn install_skse(
     result
 }
 
-/// Installs SKSE from a local `.7z` or `.zip` archive into `target.dir`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveKind {
+    Zip,
+    SevenZip,
+    Rar,
+}
+
+impl ArchiveKind {
+    fn from_path(path: &Path) -> Option<Self> {
+        let lower = path.to_string_lossy().to_lowercase();
+        if lower.ends_with(".zip") {
+            Some(Self::Zip)
+        } else if lower.ends_with(".7z") {
+            Some(Self::SevenZip)
+        } else if lower.ends_with(".rar") {
+            Some(Self::Rar)
+        } else {
+            None
+        }
+    }
+}
+
+/// Installs SKSE from a local `.7z`, `.zip`, or `.rar` archive into `target.dir`.
 pub fn install_skse_from_archive(archive: &Path, target: &ModTarget) -> Result<String, String> {
     if !target.game.is_skyrim() {
         return Err("Not a Skyrim install.".into());
     }
+    let kind = ArchiveKind::from_path(archive)
+        .ok_or_else(|| "SKSE archive must be a .7z, .zip, or .rar file.".to_string())?;
     let unpack = target
         .dir
         .join(format!("{UNPACK}-skse-{}", std::process::id()));
@@ -680,17 +704,12 @@ pub fn install_skse_from_archive(archive: &Path, target: &ModTarget) -> Result<S
     std::fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
 
     let res = (|| {
-        let lower = archive.to_string_lossy().to_lowercase();
-        if lower.ends_with(".7z") {
-            sevenz_rust2::decompress_file(archive, &unpack)
-                .map_err(|e| format!("couldn't unpack SKSE archive: {e}"))?;
-        } else if lower.ends_with(".zip") {
-            let f = std::fs::File::open(archive).map_err(|e| e.to_string())?;
-            let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-            extract_all(&mut z, &unpack)?;
-        } else {
-            return Err("SKSE archive must be a .7z or .zip file.".into());
-        }
+        let archive_name = archive
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        unpack_archive(archive, &unpack, kind, &archive_name)?;
 
         let loader_name = target.game.loader_exe();
         let skse_root = find_file_parent(&unpack, loader_name, 4)
@@ -911,6 +930,61 @@ pub fn list_for_target(target: &ModTarget) -> Vec<ModInfo> {
     }
 }
 
+/// Collects Nexus mod IDs already installed for `target` (via Stardew `manifest.json`
+/// `UpdateKeys`, Skyrim stage folder names, and `.sgl-nexus-ids`).
+pub fn installed_nexus_ids(target: &ModTarget) -> HashSet<u64> {
+    let mut ids = HashSet::new();
+    let mods_dir = target.mods_dir();
+    if let Ok(text) = std::fs::read_to_string(mods_dir.join(".sgl-nexus-ids")) {
+        for line in text.lines() {
+            if let Ok(id) = line.trim().parse::<u64>() {
+                ids.insert(id);
+            }
+        }
+    }
+    for m in list_for_target(target) {
+        if !target.game.is_skyrim()
+            && let Some(manifest) = read_manifest(&m.folder.join("manifest.json"))
+            && let Some(keys) = manifest.get("UpdateKeys").and_then(|v| v.as_array())
+        {
+            for k in keys.iter().filter_map(|v| v.as_str()) {
+                let low = k.trim().to_ascii_lowercase();
+                if let Some(rest) = low.strip_prefix("nexus:") {
+                    let num_part = rest.split(['@', ':']).next().unwrap_or("");
+                    if let Ok(id) = num_part.trim().parse::<u64>() {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+        if let Some(fname) = m.folder.file_name().and_then(|n| n.to_str()) {
+            for seg in fname.split('-') {
+                if seg.len() >= 2 && seg.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(id) = seg.parse::<u64>()
+                {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Records a Nexus mod ID installed for `target` so future collection loads recognize it.
+pub fn record_installed_nexus_id(target: &ModTarget, mod_id: u64) {
+    let dir = target.mods_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(".sgl-nexus-ids");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let needle = mod_id.to_string();
+    if existing.lines().any(|l| l.trim() == needle) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{mod_id}");
+    }
+}
+
 /// Turns a mod on or off for `target`.
 pub fn set_enabled_for_target(target: &ModTarget, m: &ModInfo, on: bool) -> Result<(), String> {
     if target.game.is_skyrim() {
@@ -935,13 +1009,31 @@ pub fn remove_for_target(target: &ModTarget, m: &ModInfo) -> Result<(), String> 
     }
 }
 
-/// Adds mods from a `.zip`, `.7z`, or folder for `target`.
+/// Adds mods from a `.zip`, `.7z`, `.rar`, or folder for `target`.
 pub fn add_for_target(source: &Path, target: &ModTarget) -> Result<Vec<String>, String> {
+    add_for_target_with_fomod(source, target, &[], None)
+}
+
+/// Adds mods for `target`, optionally applying FOMOD preset choices and an explicit
+/// mod name (used by Nexus Collections).
+pub fn add_for_target_with_fomod(
+    source: &Path,
+    target: &ModTarget,
+    fomod_choices: &[crate::nexus::FomodStepChoice],
+    override_name: Option<&str>,
+) -> Result<Vec<String>, String> {
     if target.game.is_skyrim() {
-        add_skyrim(source, target)
+        add_skyrim_with_fomod(source, target, fomod_choices, override_name)
     } else {
         add(source, &target.mods_dir())
     }
+}
+
+/// Unpacks any supported archive (`.zip`, `.7z`, `.rar`) into `dest`.
+pub fn unpack_any_archive(source: &Path, dest: &Path, file_name: &str) -> Result<(), String> {
+    let kind = ArchiveKind::from_path(source)
+        .ok_or_else(|| format!("{file_name}: unsupported archive format"))?;
+    unpack_archive(source, dest, kind, file_name)
 }
 
 // ---------- Stardew Valley mods ----------
@@ -1129,12 +1221,11 @@ pub fn set_enabled(m: &ModInfo, on: bool) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-/// Adds Stardew mods from a .zip, a folder (holding one mod or several), or a manifest.json.
-/// A mod already there (same folder name or same UniqueID) is replaced, which is how
-/// updating works. Returns the names of the mods added.
+/// Adds Stardew mods from a `.zip`, `.7z`, `.rar`, a folder (holding one mod or several),
+/// or a manifest.json. A mod already there (same folder name or same UniqueID) is replaced,
+/// which is how updating works. Returns the names of the mods added.
 pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(mods_dir).map_err(|e| format!("can't create the Mods folder: {e}"))?;
-    let lower = source.to_string_lossy().to_lowercase();
     let file_name = source
         .file_name()
         .unwrap_or_default()
@@ -1156,20 +1247,14 @@ pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
             .map(|dir| place(dir, mods_dir, false))
             .collect();
     }
-    let seven_zip = lower.ends_with(".7z");
-    if lower.ends_with(".rar") {
+    let Some(kind) = ArchiveKind::from_path(source) else {
         return Err(format!(
-            "{file_name}: .rar files aren't supported yet. Extract it, then drop the folder here."
+            "{file_name} isn't a mod (drop a .zip, .7z or .rar file, or a mod's folder)."
         ));
-    }
-    if !lower.ends_with(".zip") && !seven_zip {
-        return Err(format!(
-            "{file_name} isn't a mod (drop a .zip or .7z file, or a mod's folder)."
-        ));
-    }
+    };
     let unpack = mods_dir.join(format!("{UNPACK}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&unpack);
-    // A zip with the mod's files at its root unpacks into a folder named after the zip.
+    // An archive with the mod's files at its root unpacks into a folder named after it.
     let stem = source
         .file_stem()
         .unwrap_or_default()
@@ -1177,7 +1262,7 @@ pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
         .to_string();
     let root = unpack.join(clean_folder_name(&stem));
     let result = (|| {
-        unpack_archive(source, &root, seven_zip, &file_name)?;
+        unpack_archive(source, &root, kind, &file_name)?;
         let found = mod_folders(&root, 5);
         if found.is_empty() {
             return Err(no_mod_in(&file_name));
@@ -1191,19 +1276,117 @@ pub fn add(source: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
 fn unpack_archive(
     source: &Path,
     dest: &Path,
-    seven_zip: bool,
+    kind: ArchiveKind,
     file_name: &str,
 ) -> Result<(), String> {
-    if seven_zip {
-        sevenz_rust2::decompress_file(source, dest)
-            .map_err(|e| format!("couldn't unpack {file_name}: {e}"))?;
-    } else {
-        let file = std::fs::File::open(source).map_err(|e| format!("can't open {file_name}: {e}"))?;
-        let mut zip = zip::ZipArchive::new(file)
-            .map_err(|e| format!("{file_name} isn't a valid zip: {e}"))?;
-        extract_all(&mut zip, dest)?;
+    match kind {
+        ArchiveKind::SevenZip => sevenz_rust2::decompress_file(source, dest)
+            .map_err(|e| format!("couldn't unpack {file_name}: {e}")),
+        ArchiveKind::Zip => {
+            let file =
+                std::fs::File::open(source).map_err(|e| format!("can't open {file_name}: {e}"))?;
+            let mut zip = zip::ZipArchive::new(file)
+                .map_err(|e| format!("{file_name} isn't a valid zip: {e}"))?;
+            extract_all(&mut zip, dest)
+        }
+        ArchiveKind::Rar => extract_rar(source, dest, file_name),
     }
-    Ok(())
+}
+
+fn extract_rar(source: &Path, dest: &Path, file_name: &str) -> Result<(), String> {
+    use std::process::Command;
+
+    if !source.is_file() {
+        return Err(format!("can't open {file_name}: file not found"));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| format!("can't unpack {file_name}: {e}"))?;
+
+    let tools: &[&str] = &["unrar", "unar", "7zz", "7z", "bsdtar", "rar"];
+    let mut found_any = false;
+    let mut last_err = String::new();
+
+    for tool in tools {
+        let Some(bin) = crate::deps::which(tool) else {
+            continue;
+        };
+        found_any = true;
+        let mut cmd = Command::new(&bin);
+        match *tool {
+            "unrar" | "rar" => {
+                let mut dest_dir = dest.as_os_str().to_os_string();
+                dest_dir.push("/");
+                cmd.args(["x", "-o+", "-y", "-idq"]).arg(source).arg(dest_dir);
+            }
+            "unar" => {
+                cmd.args(["-f", "-q", "-o"]).arg(dest).arg(source);
+            }
+            "7zz" | "7z" => {
+                let mut out_arg = std::ffi::OsString::from("-o");
+                out_arg.push(dest.as_os_str());
+                cmd.args(["x", "-y"]).arg(out_arg).arg(source);
+            }
+            "bsdtar" => {
+                cmd.arg("-xf").arg(source).arg("-C").arg(dest);
+            }
+            _ => continue,
+        }
+
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                remove_escaping_symlinks(dest, dest);
+                return Ok(());
+            }
+            Ok(out) => {
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let msg = if msg.is_empty() {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                } else {
+                    msg
+                };
+                last_err = if msg.is_empty() {
+                    format!("{tool} exited with {}", out.status)
+                } else {
+                    msg
+                };
+                // Clean partial files before trying the next extractor.
+                let _ = std::fs::remove_dir_all(dest);
+                let _ = std::fs::create_dir_all(dest);
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    if !found_any {
+        return Err(format!(
+            "To unpack {file_name}, install 'unrar', 'unar', or '7z' with your package manager."
+        ));
+    }
+    Err(format!("couldn't unpack {file_name}: {last_err}"))
+}
+
+/// Removes symlinks inside `dest` whose targets resolve outside `root`, so extracted
+/// archives cannot read files outside the unpack sandbox.
+fn remove_escaping_symlinks(dir: &Path, root: &Path) {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let safe = std::fs::canonicalize(&p).is_ok_and(|t| t.starts_with(&canon_root));
+            if !safe {
+                let _ = std::fs::remove_file(&p);
+            }
+        } else if meta.is_dir() {
+            remove_escaping_symlinks(&p, root);
+        }
+    }
 }
 
 fn no_mod_in(name: &str) -> String {
@@ -1322,13 +1505,17 @@ fn count_files(dir: &Path) -> usize {
     total
 }
 
-/// Stages and deploys a Skyrim mod from a `.zip`, `.7z`, or folder.
-pub fn add_skyrim(source: &Path, target: &ModTarget) -> Result<Vec<String>, String> {
+/// Stages and deploys a Skyrim mod from a `.zip`, `.7z`, `.rar`, or folder.
+fn add_skyrim_with_fomod(
+    source: &Path,
+    target: &ModTarget,
+    fomod_choices: &[crate::nexus::FomodStepChoice],
+    override_name: Option<&str>,
+) -> Result<Vec<String>, String> {
     let stage_root = target.mods_dir();
     std::fs::create_dir_all(&stage_root)
         .map_err(|e| format!("can't create Skyrim mod staging folder: {e}"))?;
 
-    let lower = source.to_string_lossy().to_lowercase();
     let file_name = source
         .file_name()
         .unwrap_or_default()
@@ -1345,24 +1532,26 @@ pub fn add_skyrim(source: &Path, target: &ModTarget) -> Result<Vec<String>, Stri
                 target.game.loader()
             ));
         }
-        let payload = find_skyrim_payload_root(source)
-            .ok_or_else(|| no_skyrim_mod_in(&file_name))?;
-        let display_name = clean_skyrim_mod_name(&file_name);
-        let added = place_skyrim_mod(&payload, &display_name, target)?;
-        return Ok(vec![added]);
+        let fomod_tmp = stage_root.join(format!("{UNPACK}-fomod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fomod_tmp);
+        let payload = if let Some(built) = try_build_fomod_payload(source, &fomod_tmp, fomod_choices)? {
+            built
+        } else {
+            find_skyrim_payload_root(source).ok_or_else(|| no_skyrim_mod_in(&file_name))?
+        };
+        let display_name = override_name
+            .map(str::to_string)
+            .unwrap_or_else(|| clean_skyrim_mod_name(&file_name));
+        let res = place_skyrim_mod(&payload, &display_name, target).map(|a| vec![a]);
+        let _ = std::fs::remove_dir_all(&fomod_tmp);
+        return res;
     }
 
-    let seven_zip = lower.ends_with(".7z");
-    if lower.ends_with(".rar") {
+    let Some(kind) = ArchiveKind::from_path(source) else {
         return Err(format!(
-            "{file_name}: .rar files aren't supported yet. Extract it, then drop the folder here."
+            "{file_name} isn't a mod (drop a .zip, .7z or .rar file, or a mod's folder)."
         ));
-    }
-    if !lower.ends_with(".zip") && !seven_zip {
-        return Err(format!(
-            "{file_name} isn't a mod (drop a .zip or .7z file, or a mod's folder)."
-        ));
-    }
+    };
 
     let unpack = stage_root.join(format!("{UNPACK}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&unpack);
@@ -1373,20 +1562,285 @@ pub fn add_skyrim(source: &Path, target: &ModTarget) -> Result<Vec<String>, Stri
         .to_string();
 
     let result = (|| {
-        unpack_archive(source, &unpack, seven_zip, &file_name)?;
+        unpack_archive(source, &unpack, kind, &file_name)?;
         // If the user dropped an SKSE archive directly into the dropzone, install SKSE!
         if find_file_parent(&unpack, target.game.loader_exe(), 4).is_some() {
             let ver = install_skse_from_archive(source, target)?;
             return Ok(vec![format!("{} ({ver})", target.game.loader())]);
         }
-        let payload = find_skyrim_payload_root(&unpack)
-            .ok_or_else(|| no_skyrim_mod_in(&file_name))?;
-        let display_name = clean_skyrim_mod_name(&stem);
+        let fomod_tmp = unpack.join(".sgl-fomod-out");
+        let payload = if let Some(built) = try_build_fomod_payload(&unpack, &fomod_tmp, fomod_choices)? {
+            built
+        } else {
+            find_skyrim_payload_root(&unpack).ok_or_else(|| no_skyrim_mod_in(&file_name))?
+        };
+        let display_name = override_name
+            .map(str::to_string)
+            .unwrap_or_else(|| clean_skyrim_mod_name(&stem));
         let added = place_skyrim_mod(&payload, &display_name, target)?;
         Ok(vec![added])
     })();
     let _ = std::fs::remove_dir_all(&unpack);
     result
+}
+
+/// If `root` (or a single wrapper subfolder) contains `fomod/ModuleConfig.xml`, builds a
+/// flat `Data/` payload directory using `choices` (from a Nexus Collection) or sensible defaults.
+fn try_build_fomod_payload(
+    root: &Path,
+    out_dir: &Path,
+    choices: &[crate::nexus::FomodStepChoice],
+) -> Result<Option<PathBuf>, String> {
+    let Some((fomod_base, xml_path)) = find_fomod_xml(root, 2) else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(&xml_path).map_err(|e| format!("couldn't read FOMOD config: {e}"))?;
+    let xml = decode_xml_bytes(&bytes);
+    let ops = select_fomod_file_ops(&xml, choices);
+    if ops.is_empty() {
+        return Ok(None);
+    }
+    let _ = std::fs::remove_dir_all(out_dir);
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut copied_any = false;
+    for (is_folder, src_rel, dst_rel) in ops {
+        let src = resolve_fomod_rel(&fomod_base, &src_rel);
+        if !src.exists() {
+            continue;
+        }
+        let clean_dst = normalize_fomod_dest(&dst_rel);
+        let dst = if clean_dst.as_os_str().is_empty() {
+            out_dir.to_path_buf()
+        } else {
+            join_ci_path(out_dir, &clean_dst)
+        };
+        if is_folder && src.is_dir() {
+            copy_dir(&src, &dst).map_err(|e| format!("FOMOD copy failed: {e}"))?;
+            copied_any = true;
+        } else if !is_folder && src.is_file() {
+            let final_dst = if dst.is_dir() || dst_rel.is_empty() || dst_rel.ends_with(['/', '\\']) {
+                dst.join(src.file_name().unwrap_or_default())
+            } else {
+                dst
+            };
+            if let Some(p) = final_dst.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            std::fs::copy(&src, &final_dst).map_err(|e| format!("FOMOD copy failed: {e}"))?;
+            copied_any = true;
+        }
+    }
+    Ok(copied_any.then(|| out_dir.to_path_buf()))
+}
+
+fn find_fomod_xml(dir: &Path, depth: usize) -> Option<(PathBuf, PathBuf)> {
+    if let Some(fomod_dir) = find_dir_ci(dir, "fomod")
+        && let Ok(entries) = std::fs::read_dir(&fomod_dir)
+    {
+        for e in entries.flatten() {
+            if e.path().is_file()
+                && e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("ModuleConfig.xml")
+            {
+                return Some((dir.to_path_buf(), e.path()));
+            }
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let dirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    if dirs.len() == 1 {
+        return find_fomod_xml(&dirs[0], depth - 1);
+    }
+    None
+}
+
+fn decode_xml_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(bytes)
+            .trim_start_matches('\u{feff}')
+            .to_string()
+    }
+}
+
+fn resolve_fomod_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut p = PathBuf::new();
+    for part in rel.split(['\\', '/']).filter(|s| !s.is_empty() && *s != ".") {
+        if part == ".." {
+            continue;
+        }
+        p.push(part);
+    }
+    join_ci_path(base, &p)
+}
+
+fn normalize_fomod_dest(dst: &str) -> PathBuf {
+    let mut comps: Vec<&str> = dst
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if comps.first().is_some_and(|c| c.eq_ignore_ascii_case("data")) {
+        comps.remove(0);
+    }
+    let mut out = PathBuf::new();
+    for c in comps {
+        out.push(c);
+    }
+    out
+}
+
+/// Minimal FOMOD ModuleConfig.xml evaluator: collects `<requiredInstallFiles>` plus
+/// `<files>` for plugins matching `choices` (or default/single-choice plugins if empty).
+fn select_fomod_file_ops(
+    xml: &str,
+    choices: &[crate::nexus::FomodStepChoice],
+) -> Vec<(bool, String, String)> {
+    let mut ops = Vec::new();
+    // 1. Required files.
+    if let Some(req_block) = xml_inner(xml, "requiredInstallFiles") {
+        collect_file_tags(req_block, &mut ops);
+    }
+    // 2. Install steps.
+    let mut steps_xml = xml;
+    while let Some((step_attrs, step_body, rest)) = next_tag_block(steps_xml, "installStep") {
+        steps_xml = rest;
+        let step_name = xml_attr(step_attrs, "name").unwrap_or_default();
+        let step_choice = choices
+            .iter()
+            .find(|c| c.step_name.eq_ignore_ascii_case(&step_name));
+
+        let mut groups_xml = step_body;
+        while let Some((g_attrs, g_body, g_rest)) = next_tag_block(groups_xml, "group") {
+            groups_xml = g_rest;
+            let g_name = xml_attr(g_attrs, "name").unwrap_or_default();
+            let g_type = xml_attr(g_attrs, "type").unwrap_or_default();
+            let picked_names = step_choice.and_then(|sc| {
+                sc.groups
+                    .iter()
+                    .find(|(gn, _)| gn.eq_ignore_ascii_case(&g_name))
+                    .map(|(_, names)| names)
+            });
+
+            let mut plugins_xml = g_body;
+            let mut plugin_idx = 0usize;
+            while let Some((p_attrs, p_body, p_rest)) = next_tag_block(plugins_xml, "plugin") {
+                plugins_xml = p_rest;
+                let p_name = xml_attr(p_attrs, "name").unwrap_or_default();
+                let selected = if let Some(names) = picked_names {
+                    names.iter().any(|n| n.eq_ignore_ascii_case(&p_name))
+                } else if choices.is_empty() {
+                    g_type.eq_ignore_ascii_case("SelectAll")
+                        || (g_type.eq_ignore_ascii_case("SelectExactlyOne") && plugin_idx == 0)
+                } else {
+                    false
+                };
+                if selected && let Some(files_block) = xml_inner(p_body, "files") {
+                    collect_file_tags(files_block, &mut ops);
+                }
+                plugin_idx += 1;
+            }
+        }
+    }
+    ops
+}
+
+fn collect_file_tags(xml: &str, out: &mut Vec<(bool, String, String)>) {
+    let mut rest = xml;
+    while let Some(pos) = rest.find('<') {
+        rest = &rest[pos + 1..];
+        let Some(end) = rest.find('>') else { break };
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        let trimmed = tag.trim();
+        let is_folder = trimmed.starts_with("folder");
+        let is_file = trimmed.starts_with("file");
+        if (is_folder || is_file)
+            && let Some(src) = xml_attr(trimmed, "source")
+        {
+            let dst = xml_attr(trimmed, "destination").unwrap_or_default();
+            out.push((is_folder, src, dst));
+        }
+    }
+}
+
+fn xml_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    next_tag_block(xml, tag).map(|(_, body, _)| body)
+}
+
+fn next_tag_block<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut search = xml;
+    let mut offset = 0usize;
+    while let Some(pos) = search.find(&open) {
+        let after_name = pos + open.len();
+        let next_ch = search[after_name..].chars().next();
+        if !matches!(next_ch, Some(' ' | '\t' | '\r' | '\n' | '>')) {
+            offset += after_name;
+            search = &search[after_name..];
+            continue;
+        }
+        let tag_tail = &search[after_name..];
+        let gt = tag_tail.find('>')?;
+        let attrs = tag_tail[..gt].trim();
+        let body_start = after_name + gt + 1;
+        if attrs.ends_with('/') {
+            return Some((attrs.trim_end_matches('/'), "", &xml[offset + body_start..]));
+        }
+        let body_search = &search[body_start..];
+        let end_rel = body_search.find(&close)?;
+        let body = &body_search[..end_rel];
+        let rest_start = offset + body_start + end_rel + close.len();
+        return Some((attrs, body, &xml[rest_start..]));
+    }
+    None
+}
+
+fn xml_attr(attrs: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let mut pos = 0usize;
+    while let Some(idx) = attrs[pos..].find(&needle) {
+        let start = pos + idx;
+        if start > 0 && !attrs[..start].ends_with(|c: char| c.is_whitespace()) {
+            pos = start + needle.len();
+            continue;
+        }
+        let rest = attrs[start + needle.len()..].trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let val = &rest[1..];
+        let end = val.find(quote)?;
+        return Some(
+            val[..end]
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'"),
+        );
+    }
+    None
 }
 
 fn no_skyrim_mod_in(name: &str) -> String {
@@ -2156,6 +2610,71 @@ mod tests {
     }
 
     #[test]
+    fn installs_skyrim_fomod_with_collection_choices() {
+        let d = tmp("fomod");
+        let game_dir = d.join("SkyrimSE");
+        std::fs::create_dir_all(game_dir.join("Data")).unwrap();
+        std::fs::write(game_dir.join("SkyrimSE.exe"), b"exe").unwrap();
+        std::fs::write(game_dir.join("Data/Skyrim.esm"), b"esm").unwrap();
+
+        let target = ModTarget {
+            game: Moddable::SkyrimSE,
+            dir: game_dir.clone(),
+            platform: Platform::Windows,
+            via_steam: false,
+            prefix: None,
+        };
+
+        let xml = br#"<config>
+            <requiredInstallFiles>
+                <folder source="00 Core" destination="" />
+            </requiredInstallFiles>
+            <installSteps>
+                <installStep name="Options">
+                    <optionalFileGroups>
+                        <group name="Quality" type="SelectExactlyOne">
+                            <plugins>
+                                <plugin name="2K">
+                                    <files><folder source="01 2K" destination="Data" /></files>
+                                </plugin>
+                                <plugin name="4K">
+                                    <files><folder source="02 4K" destination="Data" /></files>
+                                </plugin>
+                            </plugins>
+                        </group>
+                    </optionalFileGroups>
+                </installStep>
+            </installSteps>
+        </config>"#;
+
+        let z = d.join("TestFomod.zip");
+        std::fs::write(
+            &z,
+            zip_of(&[
+                ("fomod/ModuleConfig.xml", xml),
+                ("00 Core/CoreMod.esp", b"core"),
+                ("01 2K/Textures/rock.dds", b"2k"),
+                ("02 4K/Textures/rock.dds", b"4k"),
+            ]),
+        )
+        .unwrap();
+
+        let choices = vec![crate::nexus::FomodStepChoice {
+            step_name: "Options".into(),
+            groups: vec![("Quality".into(), vec!["4K".into()])],
+        }];
+
+        let added = add_for_target_with_fomod(&z, &target, &choices, Some("Test FOMOD")).unwrap();
+        assert_eq!(added, ["Test FOMOD"]);
+        assert!(game_dir.join("Data/CoreMod.esp").is_file());
+        assert_eq!(
+            std::fs::read(game_dir.join("Data/Textures/rock.dds")).unwrap(),
+            b"4k"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn installs_skse_from_archive() {
         let d = tmp("skse-archive");
         let game_dir = d.join("SkyrimSE");
@@ -2314,7 +2833,8 @@ mod tests {
         let empty = d.join("nothing.zip");
         std::fs::write(&empty, zip_of(&[("readme.txt", b"hi")])).unwrap();
         assert!(add(&empty, &mods).unwrap_err().contains("No mod found"));
-        assert!(add(&d.join("x.rar"), &mods).unwrap_err().contains(".rar"));
+        assert!(add(&d.join("x.txt"), &mods).unwrap_err().contains("isn't a mod"));
+        assert!(add(&d.join("missing.rar"), &mods).unwrap_err().contains("can't open"));
         assert!(
             add(&d.join("broken.7z"), &mods)
                 .unwrap_err()
@@ -2364,6 +2884,31 @@ mod tests {
         assert!(mods.join("Fishing Overhaul/FishingOverhaul.dll").is_file());
         assert_eq!(add(&b, &mods).unwrap(), ["Bigger Barns"]);
         assert!(mods.join("Bigger Barns/manifest.json").is_file());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn adds_mods_from_rar_files() {
+        let Some(rar_bin) = crate::deps::which("rar") else {
+            return;
+        };
+        let d = tmp("rar");
+        let mods = d.join("Mods");
+        let src = d.join("src");
+        manifest(&src.join("RarMod"), "Rar Mod", "test.rarmod");
+        std::fs::write(src.join("RarMod/RarMod.dll"), b"dll").unwrap();
+        let archive = d.join("RarMod.rar");
+        let ok = std::process::Command::new(rar_bin)
+            .current_dir(&src)
+            .args(["a", "-idq"])
+            .arg(&archive)
+            .arg("RarMod")
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            assert_eq!(add(&archive, &mods).unwrap(), ["Rar Mod"]);
+            assert!(mods.join("RarMod/RarMod.dll").is_file());
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 

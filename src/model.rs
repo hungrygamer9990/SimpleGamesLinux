@@ -134,6 +134,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// When we last looked for a new launcher version (Unix seconds).
     pub last_update_check: u64,
+    /// Personal Nexus Mods API key (optional; enables automated downloads & collections).
+    pub nexus_api_key: String,
 }
 
 impl Default for Settings {
@@ -147,6 +149,7 @@ impl Default for Settings {
             proton_setup_done: false,
             auto_update: true,
             last_update_check: 0,
+            nexus_api_key: String::new(),
         }
     }
 }

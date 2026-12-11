@@ -5,6 +5,9 @@ use crate::deps;
 use crate::launch::{self, LaunchEnv};
 use crate::model::*;
 use crate::mods::{self, LoaderRelease, ModInfo, ModTarget, Moddable, Platform, SkyrimPlugin};
+use crate::nexus::{
+    self, CollectionFetchError, CollectionSource, CollectionSpec, NexusUser, NxmLink,
+};
 use crate::paths::Paths;
 use crate::procs;
 use crate::proton::{self, Flavor, ProtonInstall, ProtonKind, Resolved};
@@ -20,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -70,6 +73,26 @@ enum Msg {
     PickedMods(Vec<PathBuf>),
     /// Each dropped/picked file and the mods it added (or why it didn't).
     ModsAdded(Vec<(String, Result<Vec<String>, String>)>),
+    /// An `nxm://` link received from CLI or Unix socket.
+    NxmReceived(String),
+    NxmInstalled {
+        game_id: String,
+        label: String,
+        result: Result<Vec<String>, String>,
+    },
+    NexusValidated(Result<NexusUser, String>),
+    CollectionLoaded {
+        game_id: String,
+        source: CollectionLoadSource,
+        result: Result<CollectionSpec, CollectionFetchError>,
+    },
+    PickedCollectionArchive(Option<PathBuf>),
+    PickedCollectionModArchive(usize, Option<PathBuf>),
+    CollectionModDone {
+        generation: u64,
+        idx: usize,
+        result: Result<Vec<String>, String>,
+    },
 }
 
 #[derive(Clone)]
@@ -120,6 +143,60 @@ struct SavePrompt {
 enum ModSubTab {
     Mods,
     Plugins,
+    Collections,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ColModStatus {
+    Pending,
+    WaitingBrowser,
+    Downloading,
+    ReadyToInstall(PathBuf),
+    Installing,
+    Installed,
+    Skipped,
+    Failed(String),
+}
+
+#[derive(Clone)]
+enum CollectionLoadSource {
+    Remote {
+        domain: Option<String>,
+        slug: String,
+        revision: Option<u32>,
+    },
+    Archive,
+}
+
+enum AdultPromptAction {
+    Remote {
+        game_id: String,
+        domain: Option<String>,
+        slug: String,
+        revision: Option<u32>,
+    },
+    Loaded {
+        game_id: String,
+        spec: CollectionSpec,
+    },
+}
+
+struct CollectionState {
+    game_id: String,
+    target: ModTarget,
+    spec: CollectionSpec,
+    statuses: Vec<ColModStatus>,
+    include_optional: bool,
+    auto_open_next: bool,
+    queue_running: bool,
+    waiting_idx: Option<usize>,
+    waiting_opened_at: Option<std::time::SystemTime>,
+    waiting_known_temp: HashSet<PathBuf>,
+    opened_in_browser: HashSet<usize>,
+    cancel_flag: Arc<AtomicBool>,
+    dl_progress: Arc<(AtomicU64, AtomicU64)>,
+    generation: u64,
+    last_scan: Instant,
 }
 
 /// The Mods tab, showing one game's mods.
@@ -246,10 +323,19 @@ pub struct App {
     wl_accepting: Arc<AtomicBool>,
     wl_hover: bool,
     wl_dropped: Vec<PathBuf>,
+    /// Nexus Mods account check & collection installer state.
+    nexus_user: Option<Result<NexusUser, String>>,
+    nexus_checking: bool,
+    nexus_key_visible: bool,
+    collection_input: String,
+    collection_loading: bool,
+    collection: Option<CollectionState>,
+    adult_confirmed_18: bool,
+    adult_prompt: Option<AdultPromptAction>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_nxm: Option<String>) -> Self {
         let ctx = cc.egui_ctx.clone();
         egui_extras::install_image_loaders(&ctx);
         theme::apply(&ctx);
@@ -326,7 +412,29 @@ impl App {
             wl_accepting: Arc::new(AtomicBool::new(false)),
             wl_hover: false,
             wl_dropped: Vec::new(),
+            nexus_user: None,
+            nexus_checking: false,
+            nexus_key_visible: false,
+            collection_input: String::new(),
+            collection_loading: false,
+            collection: None,
+            adult_confirmed_18: false,
+            adult_prompt: None,
         };
+        {
+            let tx = app.tx.clone();
+            let ctx = app.ctx.clone();
+            nexus::spawn_nxm_listener(app.paths.data.join("nxm.sock"), move |uri| {
+                let _ = tx.send(Msg::NxmReceived(uri));
+                ctx.request_repaint();
+            });
+        }
+        if let Some(uri) = initial_nxm {
+            let _ = app.tx.send(Msg::NxmReceived(uri));
+        }
+        if !app.lib.settings.nexus_api_key.trim().is_empty() {
+            app.check_nexus_key();
+        }
         app.listen_for_wayland_drops(cc);
         let need_art: Vec<String> = app
             .lib
@@ -1224,6 +1332,105 @@ impl App {
                     }
                     self.refresh_mods();
                 }
+                Msg::NxmReceived(uri) => self.handle_nxm_uri(&uri),
+                Msg::NxmInstalled {
+                    game_id,
+                    label,
+                    result,
+                } => {
+                    match result {
+                        Ok(names) => {
+                            self.set_status(
+                                format!("Installed {} from Nexus.", names.join(", ")),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.set_status(format!("Nexus mod {label} failed: {e}"), true);
+                        }
+                    }
+                    if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
+                        self.refresh_mods();
+                    }
+                }
+                Msg::NexusValidated(r) => {
+                    self.nexus_checking = false;
+                    if let Ok(u) = &r {
+                        self.set_status(
+                            format!(
+                                "Nexus Mods connected: {} ({}).",
+                                u.name,
+                                if u.is_premium { "Premium API active" } else { "Free account" }
+                            ),
+                            false,
+                        );
+                    }
+                    self.nexus_user = Some(r);
+                }
+                Msg::CollectionLoaded {
+                    game_id,
+                    source,
+                    result,
+                } => {
+                    self.collection_loading = false;
+                    match result {
+                        Ok(spec) => {
+                            if spec.adult_content && !self.adult_confirmed_18 {
+                                self.adult_prompt = Some(AdultPromptAction::Loaded {
+                                    game_id,
+                                    spec,
+                                });
+                            } else {
+                                self.on_collection_loaded(game_id, spec);
+                            }
+                        }
+                        Err(CollectionFetchError::AdultContentBlocked) => {
+                            if let CollectionLoadSource::Remote {
+                                domain,
+                                slug,
+                                revision,
+                            } = source
+                            {
+                                self.adult_prompt = Some(AdultPromptAction::Remote {
+                                    game_id,
+                                    domain,
+                                    slug,
+                                    revision,
+                                });
+                                self.set_status(
+                                    "This collection contains adult content — waiting for 18+ confirmation.",
+                                    false,
+                                );
+                            }
+                        }
+                        Err(CollectionFetchError::Other(e)) => {
+                            self.set_status(format!("Couldn't load collection: {e}"), true);
+                        }
+                    }
+                }
+                Msg::PickedCollectionArchive(path) => {
+                    if let (Some(path), Some(d)) = (path, &self.mods) {
+                        let gid = d.id.clone();
+                        let stage = self.paths.data.join("collections").join(&gid);
+                        self.collection_loading = true;
+                        self.spawn(move || Msg::CollectionLoaded {
+                            game_id: gid,
+                            source: CollectionLoadSource::Archive,
+                            result: nexus::load_collection_archive(&path, &stage)
+                                .map_err(CollectionFetchError::Other),
+                        });
+                    }
+                }
+                Msg::PickedCollectionModArchive(idx, path) => {
+                    if let Some(path) = path {
+                        self.install_collection_entry_from_path(idx, path);
+                    }
+                }
+                Msg::CollectionModDone {
+                    generation,
+                    idx,
+                    result,
+                } => self.on_collection_mod_done(generation, idx, result),
                 Msg::SavesImported { id, result } => {
                     self.saves_busy.remove(&id);
                     let name = self
@@ -2157,6 +2364,68 @@ impl App {
                 });
             });
 
+            section(ui, "Nexus Mods & Collections (Optional API Key)", |ui| {
+                ui.label(
+                    RichText::new("Collections work for free without an API key using your browser and automatic Downloads detection. Only add a personal API key if you want one-click Premium downloads or nxm:// links.")
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("API Key");
+                    let edit = egui::TextEdit::singleline(&mut self.lib.settings.nexus_api_key)
+                        .password(!self.nexus_key_visible)
+                        .hint_text("Optional — paste from next.nexusmods.com/settings/api-keys")
+                        .desired_width(340.0);
+                    if ui.add(edit).changed() {
+                        self.dirty = true;
+                        self.nexus_user = None;
+                    }
+                    if ui
+                        .button(if self.nexus_key_visible { "Hide" } else { "Show" })
+                        .clicked()
+                    {
+                        self.nexus_key_visible = !self.nexus_key_visible;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.nexus_checking && !self.lib.settings.nexus_api_key.trim().is_empty(),
+                            egui::Button::new("Verify"),
+                        )
+                        .clicked()
+                    {
+                        self.check_nexus_key();
+                    }
+                    if self.nexus_checking {
+                        ui.spinner();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to(
+                        "Get a personal API key on Nexus Mods",
+                        "https://next.nexusmods.com/settings/api-keys",
+                    );
+                    match &self.nexus_user {
+                        Some(Ok(u)) => {
+                            let kind = if u.is_premium {
+                                "Premium — auto collection downloads enabled"
+                            } else {
+                                "Free account — nxm:// + browser queue enabled"
+                            };
+                            ui.label(
+                                RichText::new(format!("✔ Signed in as {} ({kind})", u.name))
+                                    .small()
+                                    .color(OK),
+                            );
+                        }
+                        Some(Err(e)) => {
+                            ui.label(RichText::new(e).small().color(ERROR));
+                        }
+                        None => {}
+                    }
+                });
+            });
+
             section(ui, "Where things are kept", |ui| {
                 for (label, path) in [
                     ("Library and settings", self.paths.data.clone()),
@@ -2178,7 +2447,9 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if self.add.is_some() {
+        if self.adult_prompt.is_some() {
+            self.adult_confirm_dialog(ctx);
+        } else if self.add.is_some() {
             self.add_dialog(ctx);
         } else if self.props.is_some() {
             self.props_dialog(ctx);
@@ -2191,6 +2462,75 @@ impl App {
             // Wait until installers finish (any installer, not just ours) before asking
             // about anything new, so a prompt never pops up over a setup window.
             self.download_prompt(ctx);
+        }
+    }
+
+    fn adult_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let mut choice: Option<bool> = None;
+        egui::Modal::new(egui::Id::unique("adult-age-prompt")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new("Adult Content Confirmation (18+)")
+                    .size(18.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("This Nexus Mods collection contains adult content (18+).")
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Are you over the age of 18?")
+                    .size(15.0)
+                    .strong()
+                    .color(theme::WARN),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Choose Yes to allow adult content for this session, or No to keep it blocked.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(theme::primary_button("Yes")).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("No").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+
+        match choice {
+            Some(true) => {
+                self.adult_confirmed_18 = true;
+                if let Some(pending) = self.adult_prompt.take() {
+                    match pending {
+                        AdultPromptAction::Remote {
+                            game_id,
+                            domain,
+                            slug,
+                            revision,
+                        } => {
+                            self.load_collection_spec(&game_id, domain, slug, revision);
+                        }
+                        AdultPromptAction::Loaded { game_id, spec } => {
+                            self.on_collection_loaded(game_id, spec);
+                        }
+                    }
+                }
+            }
+            Some(false) => {
+                self.adult_confirmed_18 = false;
+                self.adult_prompt = None;
+                self.set_status("Adult content blocked (requires 18+ confirmation).", true);
+            }
+            None => {}
         }
     }
 
@@ -2247,6 +2587,776 @@ impl App {
             self.dirty = true;
         } else if let Some(a) = answer {
             self.answer_prompt(a);
+        }
+    }
+
+    // ---------- Nexus Mods & Collections ----------
+
+    fn check_nexus_key(&mut self) {
+        let key = self.lib.settings.nexus_api_key.trim().to_string();
+        if key.is_empty() || self.nexus_checking {
+            return;
+        }
+        self.nexus_checking = true;
+        self.spawn(move || Msg::NexusValidated(nexus::validate_key(&key)));
+    }
+
+    fn nexus_is_premium(&self) -> bool {
+        matches!(&self.nexus_user, Some(Ok(u)) if u.is_premium)
+    }
+
+    fn handle_nxm_uri(&mut self, uri: &str) {
+        match nexus::parse_nxm(uri) {
+            Ok(NxmLink::Collection {
+                domain,
+                slug,
+                revision,
+            }) => {
+                if let Some((gid, _)) = self.find_moddable_by_domain(&domain) {
+                    self.open_mods(&gid);
+                    if let Some(d) = &mut self.mods {
+                        d.subtab = ModSubTab::Collections;
+                    }
+                    self.collection_input = uri.to_string();
+                    self.load_collection_spec(&gid, Some(domain), slug, revision);
+                } else {
+                    self.set_status(
+                        format!("No installed moddable game matches '{domain}' for that collection."),
+                        true,
+                    );
+                }
+            }
+            Ok(NxmLink::ModFile {
+                domain,
+                mod_id,
+                file_id,
+                key,
+                expires,
+            }) => {
+                let Some((gid, target)) = self.find_moddable_by_domain(&domain) else {
+                    self.set_status(
+                        format!("No installed moddable game matches '{domain}' for this Nexus link."),
+                        true,
+                    );
+                    return;
+                };
+                let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+                if api_key.is_empty() {
+                    // Never open `&nmm=1` URLs or re-launch tabs here, as that causes browser
+                    // `nxm://` loops; manual/Slow Download saves directly to `~/Downloads`.
+                    self.set_status(
+                        "Received nxm:// link — click Manual / Slow Download on Nexus Mods so your browser saves it to ~/Downloads (no API key needed).",
+                        false,
+                    );
+                    return;
+                }
+                // Check if this matches a pending collection item (to apply its FOMOD preset).
+                let matching_col_idx = self.collection.as_ref().and_then(|c| {
+                    if c.game_id != gid {
+                        return None;
+                    }
+                    c.spec.mods.iter().position(|m| {
+                        matches!(m.source, CollectionSource::Nexus { mod_id: mid, file_id: fid } if mid == mod_id && fid == file_id)
+                            || matches!(m.source, CollectionSource::Nexus { mod_id: mid, .. } if mid == mod_id)
+                    })
+                });
+                let dl_dir = self.paths.data.join("downloads/nexus");
+                if let Some(idx) = matching_col_idx {
+                    let (entry, target, cancel_flag, dl_prog, generation) = {
+                        let c = self.collection.as_mut().unwrap();
+                        c.statuses[idx] = ColModStatus::Installing;
+                        c.dl_progress.0.store(0, Ordering::Relaxed);
+                        c.dl_progress.1.store(0, Ordering::Relaxed);
+                        (
+                            c.spec.mods[idx].clone(),
+                            c.target.clone(),
+                            Arc::clone(&c.cancel_flag),
+                            Arc::clone(&c.dl_progress),
+                            c.generation,
+                        )
+                    };
+                    self.set_status(format!("Downloading {} from Nexus…", entry.name), false);
+                    self.spawn(move || {
+                        let nxm_auth = match (&key, &expires) {
+                            (Some(k), Some(e)) => Some((k.as_str(), e.as_str())),
+                            _ => None,
+                        };
+                        let res = nexus::resolve_download_url(&domain, mod_id, file_id, nxm_auth, &api_key)
+                            .and_then(|u| {
+                                let prog = Arc::clone(&dl_prog);
+                                nexus::download_archive_cancellable(
+                                    &u,
+                                    &dl_dir,
+                                    &format!("{}-{mod_id}.zip", entry.name),
+                                    &cancel_flag,
+                                    move |done, total| {
+                                        prog.0.store(done, Ordering::Relaxed);
+                                        prog.1.store(total, Ordering::Relaxed);
+                                    },
+                                )
+                            })
+                            .and_then(|archive| {
+                                let out = mods::add_for_target_with_fomod(
+                                    &archive,
+                                    &target,
+                                    &entry.fomod_choices,
+                                    Some(&entry.name),
+                                );
+                                let _ = std::fs::remove_file(&archive);
+                                out
+                            });
+                        Msg::CollectionModDone {
+                            generation,
+                            idx,
+                            result: res,
+                        }
+                    });
+                } else {
+                    let label = format!("mod #{mod_id}");
+                    self.set_status(format!("Downloading Nexus {label}…"), false);
+                    self.spawn(move || {
+                        let nxm_auth = match (&key, &expires) {
+                            (Some(k), Some(e)) => Some((k.as_str(), e.as_str())),
+                            _ => None,
+                        };
+                        let res = nexus::resolve_download_url(&domain, mod_id, file_id, nxm_auth, &api_key)
+                            .and_then(|u| nexus::download_archive(&u, &dl_dir, &format!("nexus-{mod_id}-{file_id}.zip"), |_, _| {}))
+                            .and_then(|archive| {
+                                let out = mods::add_for_target(&archive, &target);
+                                let _ = std::fs::remove_file(&archive);
+                                out
+                            });
+                        Msg::NxmInstalled {
+                            game_id: gid,
+                            label,
+                            result: res,
+                        }
+                    });
+                }
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    fn find_moddable_by_domain(&mut self, domain: &str) -> Option<(String, ModTarget)> {
+        if let Some(d) = &self.mods
+            && nexus::matches_domain(d.target.game, domain)
+        {
+            return Some((d.id.clone(), d.target.clone()));
+        }
+        let ids: Vec<String> = self.moddable_games().into_iter().map(|(id, _)| id).collect();
+        for id in ids {
+            if let Some(target) = self.mod_target(&id)
+                && nexus::matches_domain(target.game, domain)
+            {
+                return Some((id, target));
+            }
+        }
+        None
+    }
+
+    fn load_collection_from_input(&mut self, game_id: &str, target: &ModTarget) {
+        let raw = self.collection_input.trim().trim_matches(['"', '\'']).to_string();
+        if raw.is_empty() {
+            self.set_status("Paste a Nexus Collection URL, slug, or pick a collection .7z/.zip.", true);
+            return;
+        }
+        let local_path = PathBuf::from(raw.strip_prefix("file://").unwrap_or(&raw));
+        if local_path.is_file() {
+            let gid = game_id.to_string();
+            let stage = self.paths.data.join("collections").join(&gid);
+            self.collection_loading = true;
+            self.spawn(move || Msg::CollectionLoaded {
+                game_id: gid,
+                source: CollectionLoadSource::Archive,
+                result: nexus::load_collection_archive(&local_path, &stage)
+                    .map_err(CollectionFetchError::Other),
+            });
+            return;
+        }
+        let Some((domain_opt, slug, rev)) = nexus::parse_collection_input(&raw) else {
+            self.set_status("Couldn't recognize that Nexus Collection URL or slug.", true);
+            return;
+        };
+        let domain = domain_opt.or_else(|| Some(nexus::domain_for(target.game).to_string()));
+        self.load_collection_spec(game_id, domain, slug, rev);
+    }
+
+    fn load_collection_spec(
+        &mut self,
+        game_id: &str,
+        domain: Option<String>,
+        slug: String,
+        revision: Option<u32>,
+    ) {
+        if self.collection_loading {
+            return;
+        }
+        let gid = game_id.to_string();
+        let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+        let stage = self.paths.data.join("collections").join(&gid);
+        let allow_adult = self.adult_confirmed_18;
+        let slug_clone = slug.clone();
+        let domain_clone = domain.clone();
+        self.collection_loading = true;
+        self.set_status(format!("Loading collection '{slug}'…"), false);
+        self.spawn(move || Msg::CollectionLoaded {
+            game_id: gid,
+            source: CollectionLoadSource::Remote {
+                domain: domain_clone.clone(),
+                slug: slug_clone.clone(),
+                revision,
+            },
+            result: nexus::fetch_collection_from_nexus(
+                &slug_clone,
+                revision,
+                domain_clone.as_deref(),
+                &api_key,
+                &stage,
+                allow_adult,
+            ),
+        });
+    }
+
+    fn pick_collection_archive(&self) {
+        let start = self.paths.downloads();
+        self.spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_directory(start)
+                .set_title("Choose Nexus Collection .7z or .zip")
+                .add_filter("Collections", &["7z", "zip"])
+                .pick_file();
+            Msg::PickedCollectionArchive(picked)
+        });
+    }
+
+    fn pick_collection_mod_archive(&self, idx: usize, name: &str) {
+        let start = self.paths.downloads();
+        let title = format!("Choose archive for {name}");
+        self.spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_directory(start)
+                .set_title(title)
+                .add_filter("Mods", &["zip", "7z", "rar"])
+                .pick_file();
+            Msg::PickedCollectionModArchive(idx, picked)
+        });
+    }
+
+    fn on_collection_loaded(&mut self, gid: String, spec: CollectionSpec) {
+        let Some(target) = self.mod_target(&gid) else {
+            return;
+        };
+        if !spec.domain.is_empty() && !nexus::matches_domain(target.game, &spec.domain) {
+            self.set_status(
+                format!(
+                    "Collection '{}' is for '{}', not {}.",
+                    spec.name,
+                    spec.domain,
+                    target.game.edition_label()
+                ),
+                true,
+            );
+            return;
+        }
+        let installed: HashSet<String> = mods::list_for_target(&target)
+            .into_iter()
+            .map(|m| normalize(&m.name))
+            .collect();
+        let installed_ids = mods::installed_nexus_ids(&target);
+        let statuses: Vec<ColModStatus> = spec
+            .mods
+            .iter()
+            .map(|m| {
+                let name_hit = installed.contains(&normalize(&m.name));
+                let archive_hit = m
+                    .archive_name
+                    .as_deref()
+                    .and_then(|a| Path::new(a).file_stem())
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| installed.contains(&normalize(stem)));
+                let id_hit = matches!(
+                    m.source,
+                    CollectionSource::Nexus { mod_id, .. } if installed_ids.contains(&mod_id)
+                );
+                if name_hit || archive_hit || id_hit {
+                    ColModStatus::Installed
+                } else {
+                    ColModStatus::Pending
+                }
+            })
+            .collect();
+        let total = statuses.len();
+        let already = statuses
+            .iter()
+            .filter(|s| **s == ColModStatus::Installed)
+            .count();
+        self.collection = Some(CollectionState {
+            game_id: gid,
+            target,
+            spec,
+            statuses,
+            include_optional: false,
+            auto_open_next: true,
+            queue_running: false,
+            waiting_idx: None,
+            waiting_opened_at: None,
+            waiting_known_temp: HashSet::new(),
+            opened_in_browser: HashSet::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            dl_progress: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
+            generation: 1,
+            last_scan: Instant::now() - Duration::from_secs(5),
+        });
+        self.set_status(
+            format!("Collection loaded ({total} mods, {already} already installed)."),
+            false,
+        );
+        self.scan_downloads_for_collection(false);
+    }
+
+    /// Scans `~/Downloads` across all pending/waiting/downloading collection entries:
+    /// - Marks finished archives as `ReadyToInstall` so they are never opened in a browser.
+    /// - When `waiting_idx` starts downloading in `~/Downloads` (`.part`/`.crdownload` or new
+    ///   file), hands it off to `Downloading` and immediately opens the next pending link.
+    /// - Installs `ReadyToInstall` / bundled / direct entries serially one at a time.
+    fn scan_downloads_for_collection(&mut self, from_queue: bool) {
+        let downloads_dir = self.paths.downloads();
+        {
+            let Some(c) = self.collection.as_mut() else {
+                return;
+            };
+            c.last_scan = Instant::now();
+            let include_opt = c.include_optional;
+
+            for idx in 0..c.spec.mods.len() {
+                if !matches!(
+                    c.statuses[idx],
+                    ColModStatus::Pending | ColModStatus::WaitingBrowser | ColModStatus::Downloading
+                ) {
+                    continue;
+                }
+                let entry = &c.spec.mods[idx];
+                if entry.optional
+                    && !include_opt
+                    && c.statuses[idx] == ColModStatus::Pending
+                {
+                    continue;
+                }
+                if let Some(local) = &entry.local_bundle_path
+                    && local.exists()
+                {
+                    c.statuses[idx] = ColModStatus::ReadyToInstall(local.clone());
+                    if c.waiting_idx == Some(idx) {
+                        c.waiting_idx = None;
+                    }
+                    continue;
+                }
+                if let CollectionSource::Nexus { mod_id, .. } = &entry.source {
+                    match nexus::check_mod_download_state(
+                        &downloads_dir,
+                        Some(*mod_id),
+                        entry.archive_name.as_deref(),
+                    ) {
+                        Some(nexus::DownloadPresence::Finished(p)) => {
+                            c.statuses[idx] = ColModStatus::ReadyToInstall(p);
+                            if c.waiting_idx == Some(idx) {
+                                c.waiting_idx = None;
+                            }
+                        }
+                        Some(nexus::DownloadPresence::InProgress(p)) => {
+                            c.statuses[idx] = ColModStatus::Downloading;
+                            c.waiting_known_temp.insert(p);
+                            if c.waiting_idx == Some(idx) {
+                                c.waiting_idx = None;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            // Fallback handoff detection for Chrome `Unconfirmed *.crdownload` temporary files.
+            if let Some(wi) = c.waiting_idx {
+                if c.statuses.get(wi) == Some(&ColModStatus::WaitingBrowser) {
+                    let since = c
+                        .waiting_opened_at
+                        .unwrap_or_else(std::time::SystemTime::now);
+                    if let Some(new_tmp) = nexus::find_new_in_progress_download(
+                        &downloads_dir,
+                        &c.waiting_known_temp,
+                        since,
+                    ) {
+                        c.waiting_known_temp.insert(new_tmp);
+                        c.statuses[wi] = ColModStatus::Downloading;
+                        c.waiting_idx = None;
+                    }
+                } else {
+                    c.waiting_idx = None;
+                }
+            }
+        }
+
+        let is_premium = self.nexus_is_premium();
+        // Install at most one finished archive at a time so staging & plugins.txt stay serial.
+        let (install_job, auto_direct, advance_browser) = {
+            let Some(c) = self.collection.as_ref() else {
+                return;
+            };
+            let any_installing = c
+                .statuses
+                .iter()
+                .any(|s| *s == ColModStatus::Installing);
+            let mut job: Option<(usize, PathBuf)> = None;
+            let mut direct: Option<usize> = None;
+            if !any_installing {
+                for (idx, st) in c.statuses.iter().enumerate() {
+                    let entry = &c.spec.mods[idx];
+                    if entry.optional && !c.include_optional && *st == ColModStatus::Pending {
+                        continue;
+                    }
+                    match st {
+                        ColModStatus::ReadyToInstall(p) => {
+                            job = Some((idx, p.clone()));
+                            break;
+                        }
+                        ColModStatus::Pending
+                            if matches!(entry.source, CollectionSource::Direct { .. }) =>
+                        {
+                            direct = Some(idx);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let can_advance = if is_premium {
+                !any_installing && job.is_none() && direct.is_none()
+            } else {
+                true
+            };
+            let advance = from_queue
+                && can_advance
+                && c.queue_running
+                && c.auto_open_next
+                && c.waiting_idx.is_none();
+            (job, direct, advance)
+        };
+
+        if let Some((idx, archive_path)) = install_job {
+            self.install_collection_entry_from_path(idx, archive_path);
+        } else if let Some(idx) = auto_direct {
+            self.install_collection_entry_direct_or_premium(idx);
+        }
+
+        if advance_browser {
+            self.open_next_collection_mod_in_browser();
+        }
+    }
+
+    fn install_collection_entry_from_path(&mut self, idx: usize, archive_path: PathBuf) {
+        let Some(c) = self.collection.as_mut() else {
+            return;
+        };
+        if idx >= c.spec.mods.len() {
+            return;
+        }
+        c.statuses[idx] = ColModStatus::Installing;
+        c.dl_progress.0.store(0, Ordering::Relaxed);
+        c.dl_progress.1.store(0, Ordering::Relaxed);
+        if c.waiting_idx == Some(idx) {
+            c.waiting_idx = None;
+        }
+        let generation = c.generation;
+        let entry = c.spec.mods[idx].clone();
+        let target = c.target.clone();
+        self.set_status(format!("Installing {}…", entry.name), false);
+        self.spawn(move || {
+            let res = mods::add_for_target_with_fomod(
+                &archive_path,
+                &target,
+                &entry.fomod_choices,
+                Some(&entry.name),
+            );
+            Msg::CollectionModDone {
+                generation,
+                idx,
+                result: res,
+            }
+        });
+    }
+
+    fn install_collection_entry_direct_or_premium(&mut self, idx: usize) {
+        let api_key = self.lib.settings.nexus_api_key.trim().to_string();
+        let dl_dir = self.paths.data.join("downloads/collections");
+        let Some(c) = self.collection.as_mut() else {
+            return;
+        };
+        if idx >= c.spec.mods.len() {
+            return;
+        }
+        if c.cancel_flag.load(Ordering::Relaxed) {
+            c.cancel_flag = Arc::new(AtomicBool::new(false));
+        }
+        c.statuses[idx] = ColModStatus::Installing;
+        c.dl_progress.0.store(0, Ordering::Relaxed);
+        c.dl_progress.1.store(0, Ordering::Relaxed);
+        let cancel_flag = Arc::clone(&c.cancel_flag);
+        let dl_prog = Arc::clone(&c.dl_progress);
+        let generation = c.generation;
+        let entry = c.spec.mods[idx].clone();
+        let target = c.target.clone();
+        self.set_status(format!("Downloading {}…", entry.name), false);
+
+        self.spawn(move || {
+            let res = match &entry.source {
+                CollectionSource::Direct { url } => {
+                    let prog = Arc::clone(&dl_prog);
+                    nexus::download_archive_cancellable(
+                        url,
+                        &dl_dir,
+                        &format!("{}.zip", entry.name),
+                        &cancel_flag,
+                        move |done, total| {
+                            prog.0.store(done, Ordering::Relaxed);
+                            prog.1.store(total, Ordering::Relaxed);
+                        },
+                    )
+                    .and_then(|p| {
+                        let r = mods::add_for_target_with_fomod(
+                            &p,
+                            &target,
+                            &entry.fomod_choices,
+                            Some(&entry.name),
+                        );
+                        let _ = std::fs::remove_file(&p);
+                        r
+                    })
+                }
+                CollectionSource::Nexus { mod_id, file_id } => {
+                    nexus::resolve_download_url(&entry.domain, *mod_id, *file_id, None, &api_key)
+                        .and_then(|u| {
+                            let prog = Arc::clone(&dl_prog);
+                            nexus::download_archive_cancellable(
+                                &u,
+                                &dl_dir,
+                                &format!("{}-{mod_id}.zip", entry.name),
+                                &cancel_flag,
+                                move |done, total| {
+                                    prog.0.store(done, Ordering::Relaxed);
+                                    prog.1.store(total, Ordering::Relaxed);
+                                },
+                            )
+                        })
+                        .and_then(|p| {
+                            let r = mods::add_for_target_with_fomod(
+                                &p,
+                                &target,
+                                &entry.fomod_choices,
+                                Some(&entry.name),
+                            );
+                            let _ = std::fs::remove_file(&p);
+                            r
+                        })
+                }
+                CollectionSource::Bundle { .. } => entry
+                    .local_bundle_path
+                    .as_ref()
+                    .ok_or_else(|| "Bundled mod folder missing from collection archive.".to_string())
+                    .and_then(|p| {
+                        mods::add_for_target_with_fomod(
+                            p,
+                            &target,
+                            &entry.fomod_choices,
+                            Some(&entry.name),
+                        )
+                    }),
+                CollectionSource::Manual { url } => Err(format!(
+                    "Manual download required{}",
+                    url.as_deref()
+                        .map(|u| format!(": {u}"))
+                        .unwrap_or_default()
+                )),
+            };
+            Msg::CollectionModDone {
+                generation,
+                idx,
+                result: res,
+            }
+        });
+    }
+
+    fn open_collection_mod_in_browser(&mut self, idx: usize) {
+        let downloads_dir = self.paths.downloads();
+        let known_temps = nexus::list_in_progress_downloads(&downloads_dir);
+        let Some(c) = self.collection.as_mut() else {
+            return;
+        };
+        if idx >= c.spec.mods.len() {
+            return;
+        }
+        if let Some(prev) = c.waiting_idx
+            && prev != idx
+            && c.statuses.get(prev) == Some(&ColModStatus::WaitingBrowser)
+        {
+            c.statuses[prev] = ColModStatus::Pending;
+        }
+        c.opened_in_browser.insert(idx);
+        let entry_name = c.spec.mods[idx].name.clone();
+        let url = match &c.spec.mods[idx].source {
+            CollectionSource::Nexus { mod_id, file_id } => Some(nexus::nexus_mod_file_url(
+                &c.spec.mods[idx].domain,
+                *mod_id,
+                *file_id,
+            )),
+            CollectionSource::Manual { url } => url.clone(),
+            _ => None,
+        };
+        if let Some(u) = url {
+            c.statuses[idx] = ColModStatus::WaitingBrowser;
+            c.waiting_idx = Some(idx);
+            c.waiting_opened_at = Some(std::time::SystemTime::now());
+            c.waiting_known_temp = known_temps;
+            launch::open_path(Path::new(&u));
+            self.set_status(
+                format!(
+                    "Opened {entry_name} on Nexus — click Slow Download; once started, SimpleGamesLinux hands off the download and opens the next mod.",
+                ),
+                false,
+            );
+        } else {
+            c.statuses[idx] = ColModStatus::Failed("Manual download URL missing".into());
+            c.waiting_idx = None;
+            self.set_status(format!("{entry_name}: manual download required (no URL)."), true);
+        }
+    }
+
+    fn next_pending_collection_idx(&self) -> Option<usize> {
+        let c = self.collection.as_ref()?;
+        (0..c.spec.mods.len()).find(|&i| {
+            c.statuses[i] == ColModStatus::Pending
+                && !c.opened_in_browser.contains(&i)
+                && (!c.spec.mods[i].optional || c.include_optional)
+        })
+    }
+
+    fn open_next_collection_mod_in_browser(&mut self) {
+        let Some(next_idx) = self.next_pending_collection_idx() else {
+            let active_remaining = self.collection.as_ref().is_some_and(|c| {
+                c.statuses.iter().any(|s| {
+                    matches!(
+                        s,
+                        ColModStatus::Downloading
+                            | ColModStatus::ReadyToInstall(_)
+                            | ColModStatus::Installing
+                    )
+                })
+            });
+            if let Some(c) = &mut self.collection {
+                c.waiting_idx = None;
+                if !active_remaining {
+                    c.queue_running = false;
+                }
+            }
+            self.set_status(
+                if active_remaining {
+                    "All remaining mods are downloading or installing automatically…"
+                } else {
+                    "Collection queue finished!"
+                },
+                false,
+            );
+            return;
+        };
+        let entry = self.collection.as_ref().unwrap().spec.mods[next_idx].clone();
+        match &entry.source {
+            CollectionSource::Direct { .. } | CollectionSource::Bundle { .. } => {
+                self.install_collection_entry_direct_or_premium(next_idx);
+            }
+            CollectionSource::Nexus { .. } if self.nexus_is_premium() => {
+                self.install_collection_entry_direct_or_premium(next_idx);
+            }
+            _ => {
+                self.open_collection_mod_in_browser(next_idx);
+            }
+        }
+    }
+
+    fn cancel_all_collection_downloads(&mut self, close_collection: bool) {
+        if let Some(c) = &mut self.collection {
+            c.cancel_flag.store(true, Ordering::Relaxed);
+            c.generation += 1;
+            c.cancel_flag = Arc::new(AtomicBool::new(false));
+            c.dl_progress.0.store(0, Ordering::Relaxed);
+            c.dl_progress.1.store(0, Ordering::Relaxed);
+            c.queue_running = false;
+            c.waiting_idx = None;
+            c.waiting_opened_at = None;
+            c.waiting_known_temp.clear();
+            c.opened_in_browser.clear();
+            for st in &mut c.statuses {
+                if matches!(
+                    st,
+                    ColModStatus::WaitingBrowser
+                        | ColModStatus::Downloading
+                        | ColModStatus::ReadyToInstall(_)
+                        | ColModStatus::Installing
+                        | ColModStatus::Failed(_)
+                ) {
+                    *st = ColModStatus::Pending;
+                }
+            }
+        }
+        if close_collection {
+            self.collection = None;
+            self.set_status("Closed collection and canceled active downloads.", false);
+        } else {
+            self.set_status("Canceled all active collection downloads.", false);
+        }
+    }
+
+    fn on_collection_mod_done(
+        &mut self,
+        generation: u64,
+        idx: usize,
+        result: Result<Vec<String>, String>,
+    ) {
+        let Some(c) = self.collection.as_mut() else {
+            return;
+        };
+        if c.generation != generation {
+            if result.is_ok() && self.mods.as_ref().is_some_and(|d| d.id == c.game_id) {
+                self.refresh_mods();
+            }
+            return;
+        }
+        if idx >= c.statuses.len() {
+            return;
+        }
+        c.dl_progress.0.store(0, Ordering::Relaxed);
+        c.dl_progress.1.store(0, Ordering::Relaxed);
+        let mod_name = c.spec.mods[idx].name.clone();
+        let game_id = c.game_id.clone();
+        let continue_queue = c.queue_running && c.auto_open_next;
+        match result {
+            Ok(_) => {
+                c.statuses[idx] = ColModStatus::Installed;
+                if let CollectionSource::Nexus { mod_id, .. } = c.spec.mods[idx].source {
+                    mods::record_installed_nexus_id(&c.target, mod_id);
+                }
+                self.set_status(format!("Installed {mod_name}."), false);
+            }
+            Err(e) => {
+                c.statuses[idx] = ColModStatus::Failed(e.clone());
+                c.queue_running = false;
+                self.set_status(format!("{mod_name}: {e}"), true);
+            }
+        }
+        if self.mods.as_ref().is_some_and(|d| d.id == game_id) {
+            self.refresh_mods();
+        }
+        if continue_queue {
+            self.scan_downloads_for_collection(true);
         }
     }
 
@@ -2388,8 +3498,8 @@ impl App {
                     .map(|p| vec![p])
             } else {
                 dialog
-                    .set_title("Choose mod .zip or .7z files")
-                    .add_filter("Mods", &["zip", "7z"])
+                    .set_title("Choose mod .zip, .7z or .rar files")
+                    .add_filter("Mods", &["zip", "7z", "rar"])
                     .pick_files()
             };
             Msg::PickedMods(picked.unwrap_or_default())
@@ -2398,12 +3508,12 @@ impl App {
 
     fn pick_loader_archive(&self, loader_name: &str) {
         let start = self.paths.downloads();
-        let title = format!("Choose {loader_name} .7z or .zip archive");
+        let title = format!("Choose {loader_name} .7z, .zip or .rar archive");
         self.spawn(move || {
             let picked = rfd::FileDialog::new()
                 .set_directory(start)
                 .set_title(title)
-                .add_filter("Archives", &["7z", "zip"])
+                .add_filter("Archives", &["7z", "zip", "rar"])
                 .pick_file();
             Msg::PickedLoaderArchive(picked)
         });
@@ -2562,6 +3672,10 @@ impl App {
         let checking = self.loader.checking.contains(&id);
         let progress = self.loader.progress;
 
+        let collection_loading = self.collection_loading;
+        let nexus_premium = self.nexus_is_premium();
+        let nexus_checking = self.nexus_checking;
+
         let switch_options: Vec<(String, String)> = games
             .iter()
             .map(|(gid, gname)| {
@@ -2588,6 +3702,27 @@ impl App {
         let mut mods_off = game.mods_off;
         let mut mod_search = d.mod_search.clone();
         let mut subtab = d.subtab;
+
+        #[derive(Clone, Copy)]
+        enum ColUiAction {
+            LoadInput,
+            PickArchive,
+            ScanDownloads,
+            StartQueue,
+            PauseQueue,
+            CancelAll,
+            CloseCollection,
+            NextInBrowser,
+            OpenRow(usize),
+            InstallRow(usize),
+            PickRowFile(usize),
+            SkipRow(usize),
+            UnskipOrRetryRow(usize),
+            VerifyNexusKey,
+            ClearNexusKey,
+        }
+        let mut col_action: Option<ColUiAction> = None;
+        let mut nexus_dirty = false;
 
         // Top click-through breadcrumb + game header (always visible at the top).
         egui::Frame::NONE
@@ -2865,9 +4000,9 @@ impl App {
                 } else if hovering {
                     "Release to install mods".to_string()
                 } else if is_skyrim {
-                    "Drop Skyrim .zip / .7z mods or folders".to_string()
+                    "Drop Skyrim .zip / .7z / .rar mods or folders".to_string()
                 } else {
-                    "Drop Stardew .zip / .7z mods or folders".to_string()
+                    "Drop Stardew .zip / .7z / .rar mods or folders".to_string()
                 };
                 painter.text(
                     rect.center() - Vec2::new(0.0, 12.0),
@@ -2915,7 +4050,7 @@ impl App {
             });
         };
 
-        // Right column: spacious full-height Installed Mods list (and Plugins sub-tab for Skyrim).
+        // Right column: spacious full-height Installed Mods list, Plugins (Skyrim), and Collections.
         let render_right_list = |ui: &mut egui::Ui,
                                  mod_search: &mut String,
                                  subtab: &mut ModSubTab,
@@ -2923,11 +4058,22 @@ impl App {
                                  remove_mod: &mut Option<ModInfo>,
                                  confirm_remove: &mut Option<PathBuf>,
                                  plugin_toggle: &mut Option<(String, bool)>,
-                                 plugin_move: &mut Option<(String, isize)>| {
+                                 plugin_move: &mut Option<(String, isize)>,
+                                 collection_input: &mut String,
+                                 collection: &mut Option<CollectionState>,
+                                 nexus_api_key: &mut String,
+                                 nexus_key_visible: &mut bool,
+                                 nexus_user: &mut Option<Result<NexusUser, String>>,
+                                 nexus_dirty: &mut bool,
+                                 col_action: &mut Option<ColUiAction>| {
             let count = d.mods.len();
             let on = d.mods.iter().filter(|m| m.enabled).count();
             let p_on = d.plugins.iter().filter(|p| p.enabled).count();
             let p_total = d.plugins.len();
+
+            if !is_skyrim && *subtab == ModSubTab::Plugins {
+                *subtab = ModSubTab::Mods;
+            }
 
             egui::Frame::NONE
                 .fill(theme::BG_SURFACE)
@@ -2939,35 +4085,36 @@ impl App {
                     ui.set_min_height(ui.available_height());
 
                     ui.horizontal(|ui| {
-                        if is_skyrim {
-                            if theme::nav_pill(
-                                ui,
-                                &format!("Installed Mods ({on}/{count})"),
-                                *subtab == ModSubTab::Mods,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                *subtab = ModSubTab::Mods;
-                            }
-                            if theme::nav_pill(
+                        if theme::nav_pill(
+                            ui,
+                            &format!("Installed Mods ({on}/{count})"),
+                            *subtab == ModSubTab::Mods,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            *subtab = ModSubTab::Mods;
+                        }
+                        if is_skyrim
+                            && theme::nav_pill(
                                 ui,
                                 &format!("Plugins & Load Order ({p_on}/{p_total})"),
                                 *subtab == ModSubTab::Plugins,
                                 None,
                             )
                             .clicked()
-                            {
-                                *subtab = ModSubTab::Plugins;
-                            }
-                        } else {
-                            *subtab = ModSubTab::Mods;
-                            ui.label(
-                                RichText::new(format!("Installed Mods ({on} of {count} active)"))
-                                    .size(16.0)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
+                        {
+                            *subtab = ModSubTab::Plugins;
+                        }
+                        if theme::nav_pill(
+                            ui,
+                            "Collections",
+                            *subtab == ModSubTab::Collections,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            *subtab = ModSubTab::Collections;
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add(
@@ -3000,7 +4147,7 @@ impl App {
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
-                                        RichText::new("Drop a mod .zip or .7z into the box on the left, or browse for files.")
+                                        RichText::new("Drop a mod .zip, .7z or .rar into the box on the left, or browse for files.")
                                             .color(theme::TEXT_MUTED),
                                     );
                                 });
@@ -3236,6 +4383,627 @@ impl App {
                                     });
                             }
                         }
+                        ModSubTab::Collections => {
+                            egui::Frame::NONE
+                                .fill(theme::BG_COMPONENT)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if nexus_premium {
+                                        OK.gamma_multiply(0.55)
+                                    } else {
+                                        theme::BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        match &*nexus_user {
+                                            Some(Ok(u)) if u.is_premium => {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "⭐ Nexus Premium Active ({}) — full automatic collection downloads enabled",
+                                                        u.name
+                                                    ))
+                                                    .small()
+                                                    .strong()
+                                                    .color(OK),
+                                                );
+                                                if ui.button("Clear Key").clicked() {
+                                                    *col_action = Some(ColUiAction::ClearNexusKey);
+                                                }
+                                            }
+                                            Some(Ok(u)) => {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Nexus: {} (Free) — IDM browser queue",
+                                                        u.name
+                                                    ))
+                                                    .small()
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                            Some(Err(e)) => {
+                                                ui.label(
+                                                    RichText::new(format!("API key error: {e}"))
+                                                        .small()
+                                                        .color(ERROR),
+                                                );
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Nexus API (Optional — paste Premium key for zero-browser auto downloads):",
+                                                    )
+                                                    .small()
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                        }
+                                    });
+                                    if !nexus_premium {
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let key_resp = ui.add(
+                                                egui::TextEdit::singleline(nexus_api_key)
+                                                    .password(!*nexus_key_visible)
+                                                    .hint_text("Nexus Premium API key (optional)")
+                                                    .desired_width(240.0),
+                                            );
+                                            if key_resp.changed() {
+                                                *nexus_dirty = true;
+                                                *nexus_user = None;
+                                            }
+                                            let enter_key = key_resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if ui
+                                                .button(if *nexus_key_visible { "Hide" } else { "Show" })
+                                                .clicked()
+                                            {
+                                                *nexus_key_visible = !*nexus_key_visible;
+                                            }
+                                            let can_verify =
+                                                !nexus_checking && !nexus_api_key.trim().is_empty();
+                                            if ui
+                                                .add_enabled(
+                                                    can_verify,
+                                                    theme::primary_button("Verify Key"),
+                                                )
+                                                .clicked()
+                                                || (enter_key && can_verify)
+                                            {
+                                                *nexus_dirty = true;
+                                                *col_action = Some(ColUiAction::VerifyNexusKey);
+                                            }
+                                            if nexus_checking {
+                                                ui.spinner();
+                                            }
+                                            ui.hyperlink_to(
+                                                "Get API key",
+                                                "https://next.nexusmods.com/settings/api-keys",
+                                            );
+                                        });
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(collection_input)
+                                        .hint_text("Paste Nexus Collection URL, slug, or nxm://…")
+                                        .desired_width(300.0),
+                                );
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let can_load = !collection_loading
+                                    && !collection_input.trim().is_empty();
+                                if ui
+                                    .add_enabled(
+                                        can_load,
+                                        theme::primary_button("Load Collection"),
+                                    )
+                                    .clicked()
+                                    || (enter && can_load)
+                                {
+                                    *col_action = Some(ColUiAction::LoadInput);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !collection_loading,
+                                        egui::Button::new("📦 From .7z/.zip…"),
+                                    )
+                                    .on_hover_text(
+                                        "Open a downloaded Nexus Collection bundle (.7z or .zip containing collection.json)",
+                                    )
+                                    .clicked()
+                                {
+                                    *col_action = Some(ColUiAction::PickArchive);
+                                }
+                                if collection_loading {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Loading collection…").weak());
+                                }
+                            });
+                            ui.add_space(10.0);
+
+                            if let Some(col) = collection.as_mut() {
+                                let total = col.spec.mods.len();
+                                let mut needed = 0usize;
+                                let mut done = 0usize;
+                                let mut failed = 0usize;
+                                for (idx, entry) in col.spec.mods.iter().enumerate() {
+                                    if entry.optional && !col.include_optional {
+                                        continue;
+                                    }
+                                    needed += 1;
+                                    match &col.statuses[idx] {
+                                        ColModStatus::Installed | ColModStatus::Skipped => {
+                                            done += 1;
+                                        }
+                                        ColModStatus::Failed(_) => failed += 1,
+                                        _ => {}
+                                    }
+                                }
+                                let optional_count =
+                                    col.spec.mods.iter().filter(|m| m.optional).count();
+
+                                egui::Frame::NONE
+                                    .fill(theme::BG_COMPONENT)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(&col.spec.name)
+                                                    .size(15.0)
+                                                    .strong()
+                                                    .color(theme::TEXT_PRIMARY),
+                                            );
+                                            if !col.spec.author.is_empty() {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "by {}",
+                                                        col.spec.author
+                                                    ))
+                                                    .small()
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                            if let Some(rev) = col.spec.revision {
+                                                ui.label(
+                                                    RichText::new(format!("rev {rev}"))
+                                                        .small()
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "• {total} mods ({optional_count} optional)"
+                                                ))
+                                                .small()
+                                                .color(theme::TEXT_MUTED),
+                                            );
+                                            if failed > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("• {failed} failed"))
+                                                        .small()
+                                                        .color(ERROR),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .button("✖ Close")
+                                                        .on_hover_text("Cancel and close this collection")
+                                                        .clicked()
+                                                    {
+                                                        *col_action =
+                                                            Some(ColUiAction::CloseCollection);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        let frac = if needed > 0 {
+                                            done as f32 / needed as f32
+                                        } else {
+                                            1.0
+                                        };
+                                        ui.add(
+                                            egui::ProgressBar::new(frac)
+                                                .desired_width(ui.available_width())
+                                                .text(format!("{done} / {needed} complete")),
+                                        );
+                                        let any_active_work = col.queue_running
+                                            || col.waiting_idx.is_some()
+                                            || col.statuses.iter().any(|s| {
+                                                matches!(
+                                                    s,
+                                                    ColModStatus::WaitingBrowser
+                                                        | ColModStatus::Downloading
+                                                        | ColModStatus::ReadyToInstall(_)
+                                                        | ColModStatus::Installing
+                                                        | ColModStatus::Failed(_)
+                                                )
+                                            });
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if col.queue_running {
+                                                if ui.button("⏸ Pause Queue").clicked() {
+                                                    *col_action = Some(ColUiAction::PauseQueue);
+                                                }
+                                            } else {
+                                                let start_label = if nexus_premium {
+                                                    "⚡ Start Premium Queue"
+                                                } else {
+                                                    "▶ Start Free Queue"
+                                                };
+                                                let start_tip = if nexus_premium {
+                                                    "Uses your Nexus Premium API key to automatically download and install all missing mods"
+                                                } else {
+                                                    "Opens missing mods in your browser; hands off downloads cleanly and installs automatically"
+                                                };
+                                                if ui
+                                                    .add_enabled(
+                                                        !running && done < needed,
+                                                        theme::primary_button(start_label),
+                                                    )
+                                                    .on_hover_text(start_tip)
+                                                    .clicked()
+                                                {
+                                                    *col_action = Some(ColUiAction::StartQueue);
+                                                }
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    any_active_work,
+                                                    egui::Button::new(
+                                                        RichText::new("✖ Cancel All").color(ERROR),
+                                                    ),
+                                                )
+                                                .on_hover_text(
+                                                    "Stop the queue, abort active API downloads, and reset pending/downloading entries",
+                                                )
+                                                .clicked()
+                                            {
+                                                *col_action = Some(ColUiAction::CancelAll);
+                                            }
+                                            if !nexus_premium
+                                                && ui
+                                                    .add_enabled(
+                                                        !running && done < needed,
+                                                        egui::Button::new("🌐 Open Next"),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                *col_action = Some(ColUiAction::NextInBrowser);
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !running,
+                                                    egui::Button::new("🔍 Scan Downloads"),
+                                                )
+                                                .clicked()
+                                            {
+                                                *col_action = Some(ColUiAction::ScanDownloads);
+                                            }
+                                            if optional_count > 0 {
+                                                ui.checkbox(
+                                                    &mut col.include_optional,
+                                                    "Include optional",
+                                                );
+                                            }
+                                            ui.checkbox(
+                                                &mut col.auto_open_next,
+                                                "Auto-continue",
+                                            );
+                                        });
+                                        if let Some(wi) = col.waiting_idx
+                                            && let Some(entry) = col.spec.mods.get(wi)
+                                        {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "⏳ Waiting for Slow Download to start for: {} — once the browser download begins in ~/Downloads, SimpleGamesLinux hands it off and opens the next mod.",
+                                                    entry.name
+                                                ))
+                                                .small()
+                                                .color(ACCENT),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(10.0);
+
+                                let avail_h = ui.available_height().max(260.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("collection_mods_scroll")
+                                    .max_height(avail_h)
+                                    .auto_shrink(false)
+                                    .show(ui, |ui| {
+                                        for (idx, entry) in col.spec.mods.iter().enumerate() {
+                                            if !q.is_empty() && !normalize(&entry.name).contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            if entry.optional && !col.include_optional {
+                                                continue;
+                                            }
+                                            let st = &col.statuses[idx];
+                                            let row_fill = if matches!(
+                                                st,
+                                                ColModStatus::WaitingBrowser
+                                                    | ColModStatus::Downloading
+                                                    | ColModStatus::ReadyToInstall(_)
+                                                    | ColModStatus::Installing
+                                            ) {
+                                                theme::BG_CONTROL
+                                            } else {
+                                                theme::BG_COMPONENT
+                                            };
+                                            egui::Frame::NONE
+                                                .fill(row_fill)
+                                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(12, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(&entry.name)
+                                                                        .strong()
+                                                                        .color(theme::TEXT_PRIMARY),
+                                                                );
+                                                                if !entry.version.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "v{}",
+                                                                            entry.version
+                                                                        ))
+                                                                        .small()
+                                                                        .color(theme::TEXT_MUTED),
+                                                                    );
+                                                                }
+                                                                if !entry.author.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "by {}",
+                                                                            entry.author
+                                                                        ))
+                                                                        .small()
+                                                                        .color(theme::TEXT_MUTED),
+                                                                    );
+                                                                }
+                                                                if entry.optional {
+                                                                    ui.label(
+                                                                        RichText::new("Optional")
+                                                                            .small()
+                                                                            .color(theme::TEXT_MUTED),
+                                                                    );
+                                                                }
+                                                                if !entry.fomod_choices.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new("FOMOD preset")
+                                                                            .small()
+                                                                            .color(ACCENT),
+                                                                    );
+                                                                }
+                                                            });
+                                                            match st {
+                                                                ColModStatus::Installed => {
+                                                                    ui.label(
+                                                                        RichText::new("✔ Installed")
+                                                                            .small()
+                                                                            .color(OK),
+                                                                    );
+                                                                }
+                                                                ColModStatus::WaitingBrowser => {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            "⏳ Waiting in browser for download start…",
+                                                                        )
+                                                                        .small()
+                                                                        .color(ACCENT),
+                                                                    );
+                                                                }
+                                                                ColModStatus::Downloading => {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            "⬇ Downloading in browser (handed off — installing when complete)",
+                                                                        )
+                                                                        .small()
+                                                                        .color(ACCENT),
+                                                                    );
+                                                                }
+                                                                ColModStatus::ReadyToInstall(_) => {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            "📦 Downloaded — queued to install",
+                                                                        )
+                                                                        .small()
+                                                                        .color(OK),
+                                                                    );
+                                                                }
+                                                                ColModStatus::Installing => {
+                                                                    let dl_done = col.dl_progress.0.load(Ordering::Relaxed);
+                                                                    let dl_total = col.dl_progress.1.load(Ordering::Relaxed);
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.spinner();
+                                                                        let msg = if dl_total > 0 {
+                                                                            format!(
+                                                                                "Downloading {} / {}…",
+                                                                                fmt_size(dl_done),
+                                                                                fmt_size(dl_total)
+                                                                            )
+                                                                        } else if dl_done > 0 {
+                                                                            format!("Downloading {}…", fmt_size(dl_done))
+                                                                        } else {
+                                                                            "Installing…".to_string()
+                                                                        };
+                                                                        ui.label(
+                                                                            RichText::new(msg)
+                                                                                .small()
+                                                                                .color(ACCENT),
+                                                                        );
+                                                                    });
+                                                                }
+                                                                ColModStatus::Skipped => {
+                                                                    ui.label(
+                                                                        RichText::new("Skipped")
+                                                                            .small()
+                                                                            .color(theme::TEXT_MUTED),
+                                                                    );
+                                                                }
+                                                                ColModStatus::Failed(err) => {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "✘ {err}"
+                                                                        ))
+                                                                        .small()
+                                                                        .color(ERROR),
+                                                                    );
+                                                                }
+                                                                ColModStatus::Pending => {
+                                                                    let label = if entry.local_bundle_path.is_some() {
+                                                                        "Bundled in archive"
+                                                                    } else {
+                                                                        "Pending"
+                                                                    };
+                                                                    ui.label(
+                                                                        RichText::new(label)
+                                                                            .small()
+                                                                            .color(theme::TEXT_MUTED),
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                match st {
+                                                                    ColModStatus::Pending
+                                                                    | ColModStatus::WaitingBrowser
+                                                                    | ColModStatus::Downloading
+                                                                    | ColModStatus::Failed(_) => {
+                                                                        if ui.button("Skip").clicked() {
+                                                                            *col_action = Some(
+                                                                                ColUiAction::SkipRow(idx),
+                                                                            );
+                                                                        }
+                                                                        if ui
+                                                                            .add_enabled(
+                                                                                !running,
+                                                                                egui::Button::new("📁 File…"),
+                                                                            )
+                                                                            .on_hover_text(
+                                                                                "Pick an already-downloaded archive for this mod",
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            *col_action = Some(
+                                                                                ColUiAction::PickRowFile(idx),
+                                                                            );
+                                                                        }
+                                                                        if matches!(
+                                                                            entry.source,
+                                                                            CollectionSource::Nexus { .. }
+                                                                        ) {
+                                                                            if nexus_premium
+                                                                                && ui
+                                                                                    .add_enabled(
+                                                                                        !running,
+                                                                                        egui::Button::new("⚡ Auto"),
+                                                                                    )
+                                                                                    .clicked()
+                                                                            {
+                                                                                *col_action = Some(
+                                                                                    ColUiAction::InstallRow(idx),
+                                                                                );
+                                                                            }
+                                                                            if ui
+                                                                                .add_enabled(
+                                                                                    !running,
+                                                                                    egui::Button::new("🌐 Open"),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                *col_action = Some(
+                                                                                    ColUiAction::OpenRow(idx),
+                                                                                );
+                                                                            }
+                                                                        } else if matches!(
+                                                                            entry.source,
+                                                                            CollectionSource::Direct { .. }
+                                                                        ) && ui
+                                                                            .add_enabled(
+                                                                                !running,
+                                                                                egui::Button::new("⬇ Install"),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            *col_action = Some(
+                                                                                ColUiAction::InstallRow(idx),
+                                                                            );
+                                                                        } else if matches!(
+                                                                            st,
+                                                                            ColModStatus::Failed(_)
+                                                                        ) && ui
+                                                                            .button("Retry")
+                                                                            .clicked()
+                                                                        {
+                                                                            *col_action = Some(
+                                                                                ColUiAction::UnskipOrRetryRow(idx),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    ColModStatus::Skipped => {
+                                                                        if ui.button("Unskip").clicked() {
+                                                                            *col_action = Some(
+                                                                                ColUiAction::UnskipOrRetryRow(idx),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(5.0);
+                                        }
+                                    });
+                            } else if !collection_loading {
+                                ui.add_space(20.0);
+                                egui::Frame::NONE
+                                    .fill(theme::BG_COMPONENT)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("Install Nexus Collections without Vortex")
+                                                .size(15.0)
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(6.0);
+                                        for step in [
+                                            "1. Paste any Nexus Collection URL or slug above (or open a .7z/.zip collection bundle).",
+                                            "2. Click ▶ Start Free Queue — SimpleGamesLinux opens each missing mod in your browser.",
+                                            "3. Click Slow Download on Nexus Mods — finished downloads in ~/Downloads install automatically with the collection's FOMOD choices, then open the next mod.",
+                                        ] {
+                                            ui.label(
+                                                RichText::new(step).color(theme::TEXT_MUTED),
+                                            );
+                                        }
+                                    });
+                            }
+                        }
                     }
                 });
         };
@@ -3269,6 +5037,13 @@ impl App {
                             &mut confirm_remove,
                             &mut plugin_toggle,
                             &mut plugin_move,
+                            &mut self.collection_input,
+                            &mut self.collection,
+                            &mut self.lib.settings.nexus_api_key,
+                            &mut self.nexus_key_visible,
+                            &mut self.nexus_user,
+                            &mut nexus_dirty,
+                            &mut col_action,
                         );
                     },
                 );
@@ -3288,8 +5063,19 @@ impl App {
                         &mut confirm_remove,
                         &mut plugin_toggle,
                         &mut plugin_move,
+                        &mut self.collection_input,
+                        &mut self.collection,
+                        &mut self.lib.settings.nexus_api_key,
+                        &mut self.nexus_key_visible,
+                        &mut self.nexus_user,
+                        &mut nexus_dirty,
+                        &mut col_action,
                     );
                 });
+        }
+
+        if nexus_dirty {
+            self.dirty = true;
         }
 
         if let Some(d) = &mut self.mods {
@@ -3343,6 +5129,83 @@ impl App {
                 self.set_status(e, true);
             }
             self.refresh_mods();
+        }
+        if let Some(ca) = col_action {
+            match ca {
+                ColUiAction::LoadInput => {
+                    if let Some(d) = &self.mods {
+                        let gid = d.id.clone();
+                        let target = d.target.clone();
+                        self.load_collection_from_input(&gid, &target);
+                    }
+                }
+                ColUiAction::PickArchive => self.pick_collection_archive(),
+                ColUiAction::ScanDownloads => self.scan_downloads_for_collection(false),
+                ColUiAction::StartQueue => {
+                    if let Some(c) = &mut self.collection {
+                        if c.cancel_flag.load(Ordering::Relaxed) {
+                            c.cancel_flag = Arc::new(AtomicBool::new(false));
+                        }
+                        c.queue_running = true;
+                        c.auto_open_next = true;
+                    }
+                    self.scan_downloads_for_collection(true);
+                }
+                ColUiAction::PauseQueue => {
+                    if let Some(c) = &mut self.collection {
+                        c.queue_running = false;
+                    }
+                    self.set_status("Collection queue paused.", false);
+                }
+                ColUiAction::CancelAll => self.cancel_all_collection_downloads(false),
+                ColUiAction::CloseCollection => self.cancel_all_collection_downloads(true),
+                ColUiAction::VerifyNexusKey => self.check_nexus_key(),
+                ColUiAction::ClearNexusKey => {
+                    self.lib.settings.nexus_api_key.clear();
+                    self.nexus_user = None;
+                    self.dirty = true;
+                    self.set_status("Cleared Nexus Mods API key (switched to Free mode).", false);
+                }
+                ColUiAction::NextInBrowser => {
+                    self.open_next_collection_mod_in_browser();
+                }
+                ColUiAction::OpenRow(idx) => {
+                    self.open_collection_mod_in_browser(idx);
+                }
+                ColUiAction::InstallRow(idx) => {
+                    self.install_collection_entry_direct_or_premium(idx);
+                }
+                ColUiAction::PickRowFile(idx) => {
+                    if let Some(name) = self
+                        .collection
+                        .as_ref()
+                        .and_then(|c| c.spec.mods.get(idx))
+                        .map(|e| e.name.clone())
+                    {
+                        self.pick_collection_mod_archive(idx, &name);
+                    }
+                }
+                ColUiAction::SkipRow(idx) => {
+                    if let Some(c) = &mut self.collection
+                        && idx < c.statuses.len()
+                    {
+                        c.statuses[idx] = ColModStatus::Skipped;
+                        if c.waiting_idx == Some(idx) {
+                            c.waiting_idx = None;
+                        }
+                    }
+                    self.scan_downloads_for_collection(true);
+                }
+                ColUiAction::UnskipOrRetryRow(idx) => {
+                    if let Some(c) = &mut self.collection
+                        && idx < c.statuses.len()
+                    {
+                        c.statuses[idx] = ColModStatus::Pending;
+                        c.opened_in_browser.remove(&idx);
+                    }
+                    self.scan_downloads_for_collection(false);
+                }
+            }
         }
         match action {
             Some("play") => self.play(&id),
@@ -3669,11 +5532,37 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages();
         self.wayland_drops();
+        if let Some(c) = &self.collection
+            && (c.queue_running
+                || c.waiting_idx.is_some()
+                || c.statuses.iter().any(|s| {
+                    matches!(
+                        s,
+                        ColModStatus::Downloading | ColModStatus::ReadyToInstall(_)
+                    )
+                }))
+            && c.last_scan.elapsed() > Duration::from_millis(850)
+        {
+            self.scan_downloads_for_collection(true);
+        }
         if self.last_downloads_check.elapsed() > Duration::from_secs(30) {
             self.check_downloads();
         } else if self.last_activity_check.elapsed() > Duration::from_secs(3) {
             self.refresh_activity();
         }
+        let col_active = self.collection_loading
+            || self.collection.as_ref().is_some_and(|c| {
+                c.queue_running
+                    || c.waiting_idx.is_some()
+                    || c.statuses.iter().any(|s| {
+                        matches!(
+                            s,
+                            ColModStatus::Downloading
+                                | ColModStatus::ReadyToInstall(_)
+                                | ColModStatus::Installing
+                        )
+                    })
+            });
         // Look more often while something could change soon: a prompt that must hide
         // when an installer starts, a game running (for Stop), or a download in progress.
         let busy = !self.running.is_empty()
@@ -3681,7 +5570,14 @@ impl eframe::App for App {
             || self.activity.installing()
             || !self.activity.steam_running.is_empty()
             || self.loader.progress.is_some();
-        ctx.request_repaint_after(Duration::from_secs(if busy { 3 } else { 30 }));
+        let interval = if col_active {
+            Duration::from_millis(800)
+        } else if busy {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(30)
+        };
+        ctx.request_repaint_after(interval);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
